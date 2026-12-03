@@ -2,7 +2,7 @@
 
 ## 1. 设计目标
 
-VoxMinutes MVP 需要支持两类本地 ASR 引擎，并为未来云端/第三方 ASR 预留接口：
+VoxMinutes 支持两类纯本地 ASR 引擎：
 
 - **实时流式转录**（麦克风 / 系统音频）
 - **离线文件转写**（导入音频文件）
@@ -13,7 +13,6 @@ VoxMinutes MVP 需要支持两类本地 ASR 引擎，并为未来云端/第三�
 |------|------|----------|------|
 | `xasr` | 纯流式 | 实时转录，低延迟 | 基于 sherpa-onnx X-ASR |
 | `sensevoice` | VAD 伪流式 | 实时转录 + 离线文件 | 基于 sherpa-onnx SenseVoice，用 VAD 切分 |
-| `remote` | 预留接口 | 未来云端/第三方 ASR | 仅定义接口，MVP 不实现 |
 
 ---
 

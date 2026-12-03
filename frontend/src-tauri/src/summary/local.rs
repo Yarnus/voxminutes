@@ -5,12 +5,42 @@
 //! The sidecar process itself is managed by the shared `llama_sidecar`
 //! module (single long-lived child, respawned lazily when it died).
 
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use tauri::{AppHandle, Runtime};
+use std::sync::{Arc, LazyLock, Mutex};
+use tauri::{AppHandle, Emitter, Runtime};
 
-use super::client::{emit_event, CANCEL};
 use crate::llama_sidecar::{self, GenerateParams};
+
+/// Per-request cancellation flags; presence of an entry means a generation
+/// for that request id is running. Entries are removed when the generation ends.
+static CANCEL: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Payload of the `summary-stream` event emitted to the frontend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SummaryStreamEvent {
+    request_id: String,
+    /// "token" | "done" | "error"
+    kind: String,
+    text: String,
+    #[serde(default)]
+    truncated: bool,
+}
+
+fn emit_event<R: Runtime>(app: &AppHandle<R>, request_id: &str, kind: &str, text: String) {
+    let _ = app.emit(
+        "summary-stream",
+        SummaryStreamEvent {
+            request_id: request_id.to_string(),
+            kind: kind.to_string(),
+            text,
+            truncated: false,
+        },
+    );
+}
 
 /// Pick the summary model directory for a request. An explicit `model_id`
 /// must be one of `SUMMARY_MODEL_IDS`; without one, fall back to the first
@@ -28,7 +58,7 @@ fn resolve_model_dir(model_id: Option<&str>) -> Result<&'static str, String> {
             .iter()
             .find(|id| crate::model_download::summary_model_installed(id))
             .and_then(|id| crate::model_download::summary_model_dir_name(id))
-            .ok_or_else(|| "本地总结模型未下载，请先在设置页下载".to_string()),
+            .ok_or_else(|| "本地总结模型未下载，请先在设置页下载或导入".to_string()),
     }
 }
 
@@ -77,7 +107,11 @@ async fn run_local_generation<R: Runtime>(
             return;
         }
     };
-    log::info!("📝 本地总结生成 request_id={} 模型目录={}", request_id, dir_name);
+    log::info!(
+        "📝 本地总结生成 request_id={} 模型目录={}",
+        request_id,
+        dir_name
+    );
     let model_path = match llama_sidecar::find_gguf_model(dir_name) {
         Some(p) => p,
         None => {
@@ -90,7 +124,7 @@ async fn run_local_generation<R: Runtime>(
                 app,
                 request_id,
                 "error",
-                "本地总结模型未下载，请先在设置页下载".to_string(),
+                "本地总结模型未下载，请先在设置页下载或导入".to_string(),
             );
             return;
         }
@@ -155,8 +189,6 @@ async fn run_local_generation<R: Runtime>(
     };
 
     if cancelled {
-        // Cancellation ends as a normal `done`; the sidecar does not stream,
-        // so there is no partial text to deliver.
         log::info!(
             "⏹️ 本地总结已取消 request_id={}（llama-helper 子进程已终止）耗时 {:.1}s",
             request_id,
@@ -174,8 +206,6 @@ async fn run_local_generation<R: Runtime>(
                 started.elapsed().as_secs_f64(),
                 text.trim().is_empty()
             );
-            // Non-streaming backend, streaming UX: deliver the whole text as
-            // one token, then finalize with `done`.
             emit_event(app, request_id, "token", text.clone());
             emit_event(app, request_id, "done", text);
         }
@@ -193,8 +223,8 @@ async fn run_local_generation<R: Runtime>(
 
 /// Start a local (llama-helper) summary generation in the background;
 /// returns immediately. Progress is reported via `summary-stream` events
-/// keyed by `request_id`, same as `summary_generate`. `model_id` selects one
-/// of `model_download::SUMMARY_MODEL_IDS`; `None` picks the first installed.
+/// keyed by `request_id`. `model_id` selects one of `model_download::SUMMARY_MODEL_IDS`;
+/// `None` picks the first installed.
 #[tauri::command]
 pub async fn summary_local_generate<R: Runtime>(
     app: AppHandle<R>,
@@ -203,7 +233,6 @@ pub async fn summary_local_generate<R: Runtime>(
     max_tokens: Option<u32>,
     model_id: Option<String>,
 ) -> Result<(), String> {
-    // 入口日志只记模型选择与 prompt 长度，不打 prompt 正文
     log::info!(
         "📝 本地总结开始 request_id={} 模型={} prompt {} 字",
         request_id,
@@ -229,5 +258,16 @@ pub async fn summary_local_generate<R: Runtime>(
             map.remove(&request_id);
         }
     });
+    Ok(())
+}
+
+/// Cancel an in-flight local summary generation.
+#[tauri::command]
+pub fn summary_cancel(request_id: String) -> Result<(), String> {
+    let map = CANCEL.lock().map_err(|e| e.to_string())?;
+    if let Some(flag) = map.get(&request_id) {
+        log::info!("⏹️ 收到总结取消请求 request_id={}", request_id);
+        flag.store(true, Ordering::SeqCst);
+    }
     Ok(())
 }

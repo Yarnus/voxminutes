@@ -13,30 +13,23 @@ import { useAudioTest } from '@/hooks/useAudioTest'
 import { AudioWaveformBar } from '@/components/recorder/AudioWaveformBar'
 import {
   useAsrModelOptions,
-  normalizeAsrModelName,
   localAsrModelLabel,
 } from '@/components/models/AsrModelPicker'
 import { ModelSelectCard } from '@/components/models/ModelSelectCard'
-import { remoteModelDisplayName, formatModelPrice } from '@/lib/remoteModelChoice'
-import { pickLangSegment } from '@/lib/langSegment'
 import { useMessages } from '@/i18n/useMessages'
-import { useLanguageStore } from '@/stores/languageStore'
 import { Activity, AlertCircle, Mic, MonitorSpeaker, Play, Volume2 } from 'lucide-react'
 import type { AudioDevice, TranscriptSegment } from '@/types'
 
 interface AudioTestDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** 传给后端的实际模型名（远程占位名已映射为 qwen3-asr-remote） */
+  /** 传给后端的本地模型名 */
   modelName: string
-  /** 展示用的模型名（本地带「（本地）」后缀 / 远程显示名） */
+  /** 展示用的模型名（带「（本地）」后缀） */
   modelDisplayName: string
   /** ASR 模型选择（与上级录音设置弹窗共享同一 state，切换即时同步） */
   asrValue: string
   onAsrChange: (name: string) => void
-  /** 远程 ASR 子模型选择（与上级共享 useRemoteModelChoice('asr') 实例，避免选择状态分叉） */
-  remoteAsrValue: string
-  onRemoteAsrChange: (id: string) => void
   /** 采集设备列表与当前选择（同样与上级共享） */
   devices: AudioDevice[]
   micDevice: string
@@ -95,8 +88,6 @@ export function AudioTestDialog({
   modelDisplayName,
   asrValue,
   onAsrChange,
-  remoteAsrValue,
-  onRemoteAsrChange,
   devices,
   micDevice,
   systemDevice,
@@ -104,14 +95,13 @@ export function AudioTestDialog({
   onSystemDeviceChange,
 }: AudioTestDialogProps) {
   const t = useMessages()
-  const lang = useLanguageStore((s) => s.language)
   // 待开始状态：打开弹窗不自动启动；「重新测试」通过递增 runId 重跑
   const [started, setStarted] = useState(false)
   const [runId, setRunId] = useState(0)
-  // 紧凑下拉的选项数据（实时场景：本地 + 远程流式）。选择状态仍由上级共享（asrValue / remoteAsrValue props）。
-  const { localModels, remoteAsr, remoteAvailable } = useAsrModelOptions('realtime')
+  // 紧凑下拉的选项数据（仅本地模型）。选择状态仍由上级共享（asrValue props）。
+  const { localModels } = useAsrModelOptions('realtime')
   const { isLoading, error, segments, duration, progress, isPlaying, finished, levelPeak, levelActive, replay } =
-    useAudioTest(modelName, open && started, micDevice || null, systemDevice || null, runId, remoteAsrValue || null)
+    useAudioTest(modelName, open && started, micDevice || null, systemDevice || null, runId)
 
   const scrollRef = useRef<HTMLDivElement>(null)
 
@@ -132,7 +122,7 @@ export function AudioTestDialog({
     if (startedRef.current) {
       setStarted(false)
     }
-  }, [asrValue, remoteAsrValue, micDevice, systemDevice])
+  }, [asrValue, micDevice, systemDevice])
 
   // 新识别结果到达时自动滚到底部
   useEffect(() => {
@@ -158,22 +148,8 @@ export function AudioTestDialog({
   const micOptions = devices.filter((d) => d.device_type === 'Input')
   const systemOptions = devices.filter((d) => d.device_type === 'Output')
 
-  // 紧凑下拉：本地选项值 = 模型名；远程选项值 = `remote:{真实模型id}`
-  const isRemote = normalizeAsrModelName(asrValue) === 'remote'
-  const asrSelectValue = isRemote ? `remote:${remoteAsrValue}` : asrValue
-  const handleAsrSelect = (v: string) => {
-    if (v.startsWith('remote:')) {
-      // 先切换远程子模型（写后端选择），再激活「远程」占位选择
-      onRemoteAsrChange(v.slice('remote:'.length))
-      onAsrChange('remote')
-    } else {
-      onAsrChange(v)
-    }
-  }
-
-  // 当前所选 ASR 模型的卡片信息（名称/徽标/支持语言/价格，选中态展示）
-  const selectedLocal = !isRemote ? localModels.find((m) => m.name === asrValue) : undefined
-  const selectedRemote = isRemote ? remoteAsr.models.find((m) => m.id === remoteAsrValue) : undefined
+  // 当前所选 ASR 模型的卡片信息
+  const selectedLocal = localModels.find((m) => m.name === asrValue)
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
@@ -191,23 +167,17 @@ export function AudioTestDialog({
           <div className="rounded-lg border border-border/60 bg-card/50 p-3 space-y-2">
             <label className="flex flex-col gap-1">
               <span className="text-xs font-medium text-foreground">{t.recTestModelLabel}</span>
-              <select className={selectCls} value={asrSelectValue} onChange={(e) => handleAsrSelect(e.target.value)}>
+              <select className={selectCls} value={asrValue} onChange={(e) => onAsrChange(e.target.value)}>
                 {localModels.map((m) => (
                   <option key={m.name} value={m.name} disabled={m.status === 'Missing'}>
                     {localAsrModelLabel(m.name, t) + t.mdLocalSuffix}
                     {m.status === 'Missing' ? ` · ${t.recNotDownloaded}` : ''}
                   </option>
                 ))}
-                {remoteAvailable &&
-                  remoteAsr.models.map((m) => (
-                    <option key={m.id} value={`remote:${m.id}`}>
-                      {remoteModelDisplayName(m)}
-                    </option>
-                  ))}
               </select>
             </label>
 
-            {/* 所选 ASR 模型卡片（选中态，展示名称/徽标/支持语言/价格等关键信息） */}
+            {/* 所选 ASR 模型卡片（选中态，展示名称/徽标/支持语言等关键信息） */}
             {selectedLocal && (
               <ModelSelectCard
                 title={localAsrModelLabel(selectedLocal.name, t) + t.mdLocalSuffix}
@@ -230,29 +200,6 @@ export function AudioTestDialog({
                   '{list}',
                   selectedLocal.name.startsWith('x-asr-') ? t.recLangsXAsr : t.recLangsSenseVoice,
                 )}
-                active
-              />
-            )}
-            {selectedRemote && (
-              <ModelSelectCard
-                title={remoteModelDisplayName(selectedRemote)}
-                badges={[
-                  { text: t.recBadgeRemote, tone: 'remote' as const },
-                  selectedRemote.mode === 'streaming'
-                    ? { text: t.recBadgeStreaming, tone: 'streaming' as const }
-                    : { text: t.recBadgeBatch, tone: 'batch' as const },
-                  ...(selectedRemote.recommended
-                    ? [{ text: t.recRecommended.trim(), tone: 'recommended' as const }]
-                    : []),
-                ]}
-                tags={selectedRemote.tags}
-                languages={
-                  selectedRemote.languages
-                    ? t.recLangSupported.replace('{list}', pickLangSegment(selectedRemote.languages, lang))
-                    : undefined
-                }
-                collapsibleLanguages
-                priceLabel={formatModelPrice(selectedRemote, t)}
                 active
               />
             )}

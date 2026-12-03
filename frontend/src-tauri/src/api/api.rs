@@ -230,92 +230,6 @@ pub async fn api_get_recordings<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_get_model_config<R: Runtime>(
-    _app: AppHandle<R>,
-    state: tauri::State<'_, AppState>,
-    _auth_token: Option<String>,
-) -> Result<Option<ModelConfig>, String> {
-    log_info!("api_get_model_config called (native)");
-    let pool = state.db_manager.pool();
-
-    let provider = SettingsRepository::get(pool, "model.provider")
-        .await
-        .map_err(|e| e.to_string())?
-        .unwrap_or_else(|| "sherpaonnx".to_string());
-    let model = SettingsRepository::get(pool, "model.name")
-        .await
-        .map_err(|e| e.to_string())?
-        .unwrap_or_else(|| "sense-voice".to_string());
-    let whisper_model = SettingsRepository::get(pool, "model.whisper_model")
-        .await
-        .map_err(|e| e.to_string())?
-        .unwrap_or_else(|| "base".to_string());
-    let api_key = SettingsRepository::get(pool, "model.api_key")
-        .await
-        .map_err(|e| e.to_string())?;
-    let ollama_endpoint = SettingsRepository::get(pool, "model.ollama_endpoint")
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(Some(ModelConfig {
-        provider,
-        model,
-        whisper_model,
-        api_key,
-        ollama_endpoint,
-    }))
-}
-
-#[tauri::command]
-pub async fn api_save_model_config<R: Runtime>(
-    _app: AppHandle<R>,
-    state: tauri::State<'_, AppState>,
-    provider: String,
-    model: String,
-    whisper_model: String,
-    api_key: Option<String>,
-    ollama_endpoint: Option<String>,
-    _auth_token: Option<String>,
-) -> Result<serde_json::Value, String> {
-    log_info!(
-        "api_save_model_config called (native): provider='{}', model='{}', whisperModel='{}', ollamaEndpoint={:?}",
-        &provider,
-        &model,
-        &whisper_model,
-        &ollama_endpoint
-    );
-    let pool = state.db_manager.pool();
-
-    SettingsRepository::set(pool, "model.provider", &provider)
-        .await
-        .map_err(|e| e.to_string())?;
-    SettingsRepository::set(pool, "model.name", &model)
-        .await
-        .map_err(|e| e.to_string())?;
-    SettingsRepository::set(pool, "model.whisper_model", &whisper_model)
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(endpoint) = ollama_endpoint.as_deref() {
-        SettingsRepository::set(pool, "model.ollama_endpoint", endpoint)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    if let Some(key) = api_key.as_deref() {
-        if !key.is_empty() {
-            SettingsRepository::set(pool, "model.api_key", key)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-    }
-
-    log_info!("Successfully saved model configuration to settings");
-    Ok(serde_json::json!({
-        "status": "success",
-        "message": "Model configuration saved successfully"
-    }))
-}
-
-#[tauri::command]
 pub async fn api_delete_recording<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
@@ -741,14 +655,11 @@ pub async fn api_get_transcript_config<R: Runtime>(
         .await
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| "sense-voice".to_string());
-    let api_key = SettingsRepository::get(pool, "transcript.api_key")
-        .await
-        .map_err(|e| e.to_string())?;
 
     Ok(Some(TranscriptConfig {
         provider,
         model,
-        api_key,
+        api_key: None,
     }))
 }
 
@@ -758,9 +669,8 @@ pub async fn api_save_transcript_config<R: Runtime>(
     state: tauri::State<'_, AppState>,
     provider: String,
     model: String,
-    api_key: Option<String>,
+    _api_key: Option<String>,
     _auth_token: Option<String>,
-    remote_asr_model: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "api_save_transcript_config called (native): provider='{}', model='{}'",
@@ -768,16 +678,12 @@ pub async fn api_save_transcript_config<R: Runtime>(
         &model
     );
 
-    // 远程 ASR 模型竞态修复（2026-09-28）：前端把「当前真实选择」随保存一并传来，
-    // 后端以此为权威同步 REMOTE_ASR_MODEL 并落盘 —— 不依赖模型选择器先前的异步持久化
-    // （用户刚切完模型就点开始录音时，异步落盘可能还没完成，引擎会拿旧模型跑整场录音；
-    // 生产实测 UI 显示 qwen、实际跑了 4.8 分钟 doubao）。占位名/空值不动现有选择（坑 #40）。
-    let is_remote_provider =
-        provider == "remote-qwen3-asr" || model.starts_with("qwen3-asr-remote");
-    if is_remote_provider {
-        if let Some(explicit) = remote_asr_model.as_deref() {
-            crate::audio::transcription::apply_explicit_remote_asr_model(explicit);
-        }
+    if provider == "remote-qwen3-asr"
+        || provider == "remote"
+        || model == "remote"
+        || model.starts_with("qwen3-asr-remote")
+    {
+        return Err("不支持远程语音识别，请选择本地模型（SenseVoice / X-ASR）。".to_string());
     }
 
     let pool = state.db_manager.pool();
@@ -788,41 +694,12 @@ pub async fn api_save_transcript_config<R: Runtime>(
     SettingsRepository::set(pool, "transcript.model", &model)
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(key) = api_key.as_deref() {
-        if !key.is_empty() {
-            SettingsRepository::set(pool, "transcript.api_key", key)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-    }
 
     log_info!("Successfully saved transcript configuration to settings");
     Ok(serde_json::json!({
         "status": "success",
         "message": "Transcript configuration saved successfully"
     }))
-}
-
-#[tauri::command]
-pub async fn api_get_api_key<R: Runtime>(
-    _app: AppHandle<R>,
-    _state: tauri::State<'_, AppState>,
-    _provider: Option<String>,
-    _auth_token: Option<String>,
-) -> Result<Option<String>, String> {
-    log_info!("api_get_api_key called (native) - returning None");
-    Ok(None)
-}
-
-#[tauri::command]
-pub async fn api_get_transcript_api_key<R: Runtime>(
-    _app: AppHandle<R>,
-    _state: tauri::State<'_, AppState>,
-    _provider: Option<String>,
-    _auth_token: Option<String>,
-) -> Result<Option<String>, String> {
-    log_info!("api_get_transcript_api_key called (native) - returning None");
-    Ok(None)
 }
 
 /// Opens the recording's folder in the system file explorer

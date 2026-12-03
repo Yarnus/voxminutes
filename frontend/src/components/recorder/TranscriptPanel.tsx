@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef } from 'react'
-import { AlertTriangle, Mic } from 'lucide-react'
+import { Mic } from 'lucide-react'
 import { useAppStore } from '@/state'
 import { useMessages } from '@/i18n/useMessages'
 import type { TranscriptSegment } from '@/types'
@@ -21,8 +21,6 @@ export function TranscriptPanel() {
   const translateEnabled = useAppStore((s) => s.translateEnabled)
   const vadSpeaking = useAppStore((s) => s.vadSpeaking)
   const paragraphStarts = useAppStore((s) => s.paragraphStarts)
-  const isRecording = useAppStore((s) => s.isRecording)
-  const asrStopReason = useAppStore((s) => s.asrStopReason)
   const t = useMessages()
 
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -87,21 +85,6 @@ export function TranscriptPanel() {
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
-      {/* 识别已停止（2026-09-29）：远程流式 ASR 因积分不足/服务不可用终止后，
-          这里常驻提示一次（此前只有一条 5 秒 toast，用户完全无感）。
-          纯提示——录音与落盘不受影响，停止后仍可用历史页的离线识别补齐。 */}
-      {isRecording && asrStopReason && (
-        <div className="shrink-0 flex items-start gap-1.5 border-b border-amber-300/60 bg-amber-50 px-3 py-1.5 text-[11px] leading-relaxed text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
-          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>
-            {asrStopReason === 'credits'
-              ? t.recAsrStoppedCredits
-              : asrStopReason === 'config' || asrStopReason === 'unavailable'
-                ? t.recAsrStoppedConfig
-                : t.recAsrStopped}
-          </span>
-        </div>
-      )}
       <div
         ref={scrollRef}
         className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-2"

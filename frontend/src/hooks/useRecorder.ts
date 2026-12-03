@@ -22,14 +22,9 @@ import {
   setMicMute as ipcSetMicMute,
 } from '@/services/ipc'
 import { useMessages } from '@/i18n/useMessages'
-import { useRemoteModelChoiceStore } from '@/stores/remoteModelChoiceStore'
 import { toast } from 'sonner'
 
 export const DEFAULT_ASR_MODEL = 'x-asr-480ms'
-
-/** 「远程模型」在前端的占位名。真实远程模型 id 由 useRemoteModelChoice 解析，
- *  这里只是让 UI 有一个稳定的「走远程」标记（后端识别 qwen3-asr-remote 前缀）。 */
-export const REMOTE_ASR_PLACEHOLDER = 'qwen3-asr-remote'
 
 function generateRecordingTitle(base: string): string {
   const now = new Date()
@@ -283,19 +278,7 @@ export function useRecorder() {
       setProcessing(true)
       setAsrModelStatus('loading')
       try {
-        let modelToUse = options.modelName || DEFAULT_ASR_MODEL
-        // 前端「远程模型」占位名统一映射到后端识别的 qwen3-asr-remote
-        if (modelToUse === 'remote') {
-          modelToUse = 'qwen3-asr-remote'
-        }
-        // 远程时把「当前真实选择」一并传给后端（2026-09-28 竞态修复）：
-        // 全局 store 是前端唯一权威内存副本，选择器改选后这里立刻能读到，
-        // 而后端 remote_asr_config.json 的异步持久化可能还没落盘 ——
-        // 不显式传，引擎会拿旧模型跑整场录音（UI 显示与计费模型对不上）。
-        const isRemoteModel = modelToUse.startsWith('qwen3-asr-remote')
-        const remoteAsrModel = isRemoteModel
-          ? useRemoteModelChoiceStore.getState().values.asr || null
-          : null
+        const modelToUse = options.modelName || DEFAULT_ASR_MODEL
 
         // 先写语言偏好：SenseVoice 引擎在模型加载时读取该偏好构造识别器
         if (options.language) {
@@ -303,14 +286,9 @@ export function useRecorder() {
         }
         await sherpaOnnxLoadModel(modelToUse)
         await apiSaveTranscriptConfig(
-          modelToUse.startsWith('x-asr-')
-            ? 'x-asr'
-            : isRemoteModel
-              ? 'remote-qwen3-asr'
-              : 'sherpaonnx',
+          modelToUse.startsWith('x-asr-') ? 'x-asr' : 'sherpaonnx',
           modelToUse,
-          null,
-          remoteAsrModel
+          null
         )
         setAsrModelStatus('loaded')
         // 回写实际使用的模型名，保持左侧栏信息框显示与当前引擎一致

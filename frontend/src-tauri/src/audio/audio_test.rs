@@ -81,8 +81,7 @@ impl Drop for AudioTestSession {
 
 /// Start an audio-test session.
 ///
-/// * `model_name` — ASR model to exercise (e.g. "x-asr-480ms", "sense-voice",
-///   "qwen3-asr-remote-streaming").
+/// * `model_name` — local ASR model to exercise (e.g. "x-asr-480ms", "sense-voice").
 /// * `mic_device_name` / `system_device_name` — 可选的设备名（测试弹窗里用户显式
 ///   选择的采集设备）；均为 None 时沿用系统默认（macOS 智能选择）。
 ///
@@ -93,7 +92,6 @@ pub async fn start_audio_test<R: Runtime>(
     model_name: String,
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
-    remote_asr_model: Option<String>,
 ) -> Result<f32, String> {
     // 先停掉任何残留会话再启动：前端「停止→启动」两步之间旧会话可能尚未清理完，
     // 直接返回「正在进行中」会让重新测试偶发失败。停旧开新保证只有一个采集管线。
@@ -101,43 +99,13 @@ pub async fn start_audio_test<R: Runtime>(
 
     info!("🎧 Starting audio test with model: {}", model_name);
 
-    // 远程模型竞态修复（2026-09-28，与 api_save_transcript_config 的 remote_asr_model 同源）：
-    // 前端把当前真实远程选择一并传来，后端以此为权威 —— 用户刚在弹窗里切完模型就点
-    // 「开始测试」时，选择器的异步持久化可能还没落盘，不覆盖就会拿旧模型跑测试。
-    if model_name.starts_with("qwen3-asr-remote") {
-        if let Some(explicit) = remote_asr_model.as_deref() {
-            transcription::apply_explicit_remote_asr_model(explicit);
-        }
-    }
-
-    // 音频测试免计费：测试期间的远程流式会话带 free=1（网关记 0 积分消耗）。
-    // 所有提前返回路径都必须复位，否则下一次录音会被误判成免费。
-    transcription::remote_asr_streaming_provider::set_asr_free_billing(true);
-
     // 取消信号：在会话注册进 AUDIO_TEST_SESSION 之前（校验/建流窗口）收到 stop 时，
     // stop 会把该标志置位，start 在检查点读到后自行清理退出。
     let cancel = Arc::new(AtomicBool::new(false));
     *CURRENT_CANCEL.lock().unwrap() = Some(cancel.clone());
 
-    // 1. Persist the selected model as the active transcript config so the
-    //    transcription worker picks it up.
-    //
-    // ⚠️ 归一化（2026-10-02 真机 bug）：前端 AsrModelPicker 会把「远程」归一化成
-    //    字面量 `"remote"`（见 AsrModelPicker.normalizeAsrModelName），
-    //    而这里原先只用 `starts_with("qwen3-asr-remote")` 判断 —— `"remote"` 判不中，
-    //    于是 provider 落到 `"sherpaonnx"`，存出 `sherpaonnx + "remote"` 这种错配。
-    //    紧接着的 validate_transcription_model_ready 会去加载一个名叫 "remote" 的
-    //    本地模型 → 必然失败 → 直接 return Err → **测试音频永远不会播放**
-    //    （用户反馈：「语音模型测试里面的测试音频都没有播放」「没有出来任何东西」）。
-    let model_name = if model_name == "remote" {
-        "qwen3-asr-remote".to_string()
-    } else {
-        model_name
-    };
     let provider = if model_name.starts_with("x-asr-") {
         "x-asr"
-    } else if model_name.starts_with("qwen3-asr-remote") {
-        "remote-qwen3-asr"
     } else {
         "sherpaonnx"
     };
@@ -151,7 +119,6 @@ pub async fn start_audio_test<R: Runtime>(
             model_name.clone(),
             None,
             None,
-            None,
         )
         .await
         .map_err(|e| format!("保存 ASR 配置失败: {}", e))?;
@@ -160,7 +127,6 @@ pub async fn start_audio_test<R: Runtime>(
     // 2. Validate / load the model before opening the audio pipeline.
     if let Err(e) = transcription::validate_transcription_model_ready(&app).await {
         error!("Audio test model validation failed: {}", e);
-        transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
         return Err(format!(
             "ASR 模型加载失败：{}。请返回上一步更换模型后再试。",
             e
@@ -181,7 +147,6 @@ pub async fn start_audio_test<R: Runtime>(
         });
 
     if !wav_path.exists() {
-        transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
         return Err(format!(
             "找不到测试音频文件: {}。请确认应用已正确打包。",
             wav_path.display()
@@ -191,7 +156,7 @@ pub async fn start_audio_test<R: Runtime>(
     // 预重采样到 48kHz（P0 修复 + 进程级缓存）：example_audio.wav 是 24kHz，
     // sinc 重采样耗时 ~5.6s，原先每次测试都在这里重做，且「缓存进会话」随会话
     // 结束即失效——每次测试都重新付这笔时间。改为进程级 OnceLock 缓存，首次算一次，
-    // 之后的测试（含 X-ASR/远程切换重启）零等待。
+    // 之后的测试（含 X-ASR 切换重启）零等待。
     let samples: Arc<Vec<f32>> = if let Some(cached) = RESAMPLED_WAV_CACHE.get() {
         cached.clone()
     } else {
@@ -201,18 +166,11 @@ pub async fn start_audio_test<R: Runtime>(
         let t_resample = Instant::now();
         let resampled = if parsed_rate != 48000 {
             let rate = parsed_rate;
-            let res = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 super::audio_processing::resample_audio(&parsed, rate, 48000)
             })
             .await
-            .map_err(|e| format!("重采样任务失败: {}", e));
-            match res {
-                Ok(v) => v,
-                Err(e) => {
-                    transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
-                    return Err(e);
-                }
-            }
+            .map_err(|e| format!("重采样任务失败: {}", e))?
         } else {
             parsed
         };
@@ -233,10 +191,8 @@ pub async fn start_audio_test<R: Runtime>(
     // 4. Build a standalone RecordingManager (do NOT use the global
     //    RECORDING_MANAGER used by meeting recording).
     let mut manager = RecordingManager::new();
-    // X-ASR 与「远程流式 ASR」都需要持续音频流 → 绕过 VAD 分段
-    let bypass_vad = model_name.starts_with("x-asr-")
-        || (model_name.starts_with("qwen3-asr-remote")
-            && crate::audio::transcription::engine::is_remote_asr_streaming());
+    // X-ASR 需要持续音频流 → 绕过 VAD 分段
+    let bypass_vad = model_name.starts_with("x-asr-");
 
     // 设备：用户在测试弹窗显式选择时走自定义设备路径；否则沿用系统默认（macOS 智能选择）
     let transcription_receiver = if mic_device_name.is_some() || system_device_name.is_some() {
@@ -271,10 +227,7 @@ pub async fn start_audio_test<R: Runtime>(
                 super::recording_preferences::get_default_recordings_folder(),
             )
             .await
-            .map_err(|e| {
-                transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
-                format!("启动音频采集失败: {}", e)
-            })?
+            .map_err(|e| format!("启动音频采集失败: {}", e))?
     } else {
         manager
             .start_recording_with_defaults_and_auto_save(
@@ -283,10 +236,7 @@ pub async fn start_audio_test<R: Runtime>(
                 super::recording_preferences::get_default_recordings_folder(),
             )
             .await
-            .map_err(|e| {
-                transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
-                format!("启动音频采集失败: {}", e)
-            })?
+            .map_err(|e| format!("启动音频采集失败: {}", e))?
     };
 
     // Audio test should capture both system audio and microphone speech.
@@ -298,7 +248,6 @@ pub async fn start_audio_test<R: Runtime>(
     // 取消检查点：启动（校验/建流）期间用户已点停止 → 自行清理后静默退出。
     if cancel.load(Ordering::Relaxed) {
         info!("🎧 Audio test cancelled during startup (before transcription task)");
-        transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
         let _ = manager.stop_streams_and_force_flush().await;
         manager.cleanup_without_save().await;
         return Ok(duration_seconds);
@@ -400,7 +349,6 @@ pub async fn start_audio_test<R: Runtime>(
     .unwrap_or(None);
     if cancel.load(Ordering::Relaxed) {
         // 播放流刚建好但用户已停止：立即停掉播放线程，避免测试音继续外放
-        transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
         wav_playback.stop();
         wav_playback.join();
         return Ok(duration_seconds);
@@ -426,7 +374,6 @@ pub async fn start_audio_test<R: Runtime>(
                 session.wav_playback = Some(wav_playback);
             }
             None => {
-                transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
                 wav_playback.stop();
                 wav_playback.join();
                 return Ok(duration_seconds);
@@ -449,9 +396,6 @@ async fn stop_internal() {
         let mut guard = AUDIO_TEST_SESSION.lock().unwrap();
         guard.take()
     };
-
-    // 测试会话结束：复位免计费标志（无论是否有会话）
-    transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
 
     let Some(mut session) = session_opt else {
         // 启动早期阶段（校验模型/建流中，会话尚未注册）：置位取消信号，

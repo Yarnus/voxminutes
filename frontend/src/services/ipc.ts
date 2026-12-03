@@ -24,14 +24,12 @@ import type {
   RetranscriptionResult,
   RetranscriptionError,
   RetranscriptionPartial,
-  RemoteAsrConfig,
   AudioLevelUpdate,
   TranslateUpdate,
   TranslateTextStreamEvent,
   TranslationDirection,
   TranslateTargetLang,
   TranslationEngine,
-  SummaryApiConfig,
   SummaryStreamEvent,
   SummaryLocalModelInfo,
   ModelLoadingEvent,
@@ -355,12 +353,8 @@ export async function apiGetTranscriptConfig(): Promise<{ provider: string; mode
   return invoke('api_get_transcript_config', { authToken: null })
 }
 
-/** 保存转写配置。远程（provider=remote-qwen3-asr）时必须把当前真实远程模型 id
- *  一并传给后端（remoteAsrModel）——后端以此为权威同步 REMOTE_ASR_MODEL 并落盘，
- *  不依赖模型选择器先前的异步持久化（2026-09-28 竞态修复：刚切完模型就点开始录音，
- *  异步落盘未完成时引擎会拿旧模型跑整场录音）。 */
-export async function apiSaveTranscriptConfig(provider: string, model: string, apiKey: string | null, remoteAsrModel?: string | null): Promise<void> {
-  return invoke('api_save_transcript_config', { provider, model, apiKey, authToken: null, remoteAsrModel: remoteAsrModel ?? null })
+export async function apiSaveTranscriptConfig(provider: string, model: string, apiKey: string | null): Promise<void> {
+  return invoke('api_save_transcript_config', { provider, model, apiKey, authToken: null })
 }
 
 // ── 录音偏好 ──────────────────────────────────────────────────────────────────
@@ -389,167 +383,27 @@ export async function selectRecordingFolder(): Promise<string | null> {
   return invoke<string | null>('select_recording_folder')
 }
 
-// ── 远程服务（网关：ASR / 翻译 / TTS 共用） ─────────────────────────────────────
-
-export async function setRemoteConfig(serverUrl: string, license: string, modelName?: string): Promise<void> {
-  return invoke('set_remote_config', { serverUrl, license, modelName: modelName ?? null })
+/** 录音中热切换本地流式 ASR 引擎（X-ASR）。 */
+export async function switchAsrModel(): Promise<void> {
+  return invoke('switch_asr_model')
 }
 
-/** 只更新远程服务器地址（空串 = 恢复内置默认 https://api.voxmin.top），不动授权码/模型选择。 */
-export async function setRemoteEndpoint(endpoint: string): Promise<void> {
-  return invoke('set_remote_endpoint', { endpoint })
+// ── 本地 TTS（sherpa-onnx） ──────────────────────────────────────────────────
+
+export async function ttsListModels(): Promise<import('@/types').LocalTtsModelInfo[]> {
+  return invoke('tts_list_models')
 }
 
-/** 远程连通性检查结果（两段式）。
- *  - ok：HTTP /health（服务器/域名/证书可达）
- *  - streamingOk：流式识别通道（wss 握手）是否可用；null = 不适用/未检测
- *    （未选流式模型、无授权码，或服务器本身不可达）
- *  - streamingError：streamingOk === false 时的原因（可直接展示） */
-export interface RemoteHealthResult {
-  ok: boolean
-  streamingOk: boolean | null
-  streamingError: string | null
-}
-
-export async function checkRemoteAsrHealth(endpoint: string): Promise<RemoteHealthResult> {
-  return invoke<RemoteHealthResult>('check_remote_asr_health_cmd', { endpoint })
-}
-
-/** 提前预热流式识别通道（fire-and-forget）：App 启动 / 打开录音弹窗 / 切换识别模型时调用。
- *  预检成功有 5 分钟缓存，点「开始录音」时命中即免掉 ~3.5s 跨境握手。
- *  未配置远程/探测失败都被后端吞掉（只记日志），调用方无需处理错误。 */
-export function warmRemoteStreaming(): void {
-  invoke('warm_remote_streaming').catch(() => {})
-}
-
-export async function getRemoteConfig(): Promise<RemoteAsrConfig> {
-  return invoke<RemoteAsrConfig>('get_remote_config')
-}
-
-export async function setRemoteEnabled(enabled: boolean): Promise<void> {
-  return invoke('set_remote_enabled', { enabled })
-}
-
-export async function getRemoteEnabled(): Promise<boolean> {
-  return invoke<boolean>('get_remote_enabled')
-}
-
-/** 网关当前启用的远程模型（asr/translate/tts 各自的模型 id） */
-export async function getRemoteModels(): Promise<{ asr: string; translate: string; tts: string }> {
-  return invoke('get_remote_models')
-}
-
-export interface RemoteModelItem {
-  id: string
-  object: string
-  owned_by: string
-  kind: 'asr' | 'translate' | 'tts'
-  /** 前端显示名（可空串，空则回退 id） */
-  display_name?: string
-  /** 支持语言（可空串） */
-  languages?: string
-  /** ASR 专用：机器可读的支持语言码（规范码 ISO-639-1 + yue，由网关随目录下发）。
-   *  用于在 ASR 模型旁渲染「识别语言」下拉框；客户端只发规范码，
-   *  到各上游实际代码（豆包 zh-CN / Deepgram 粤语 zh-HK 等）的转换在网关完成。 */
-  language_codes?: string[]
-  /** 推荐模型（排序置顶 + 推荐标记） */
-  recommended?: boolean
-  price?: number
-  price_unit?: string
-  /** 流式(streaming) / 非流式(batch) */
-  mode?: 'streaming' | 'batch'
-  /** 推理模型（先输出思维链）：**不适合实时逐句翻译**（长句会把 max_tokens 全花在
-   *  推理上 → 正文为空）。客户端据此把它们从实时翻译选择器里排除；会议总结不受影响。 */
-  reasoning?: boolean
-  /** LLM 用途（网关后台可配，随 /v1/models 下发）：
-   *  'both' 翻译与会议总结都能选；'translate' 只翻译（如豆包机器翻译）；
-   *  'summary' 只总结（如 deepseek-flash：输出价是输入的 4 倍，翻译成本是 qwen-flash 的 15 倍）。
-   *  客户端据此过滤选择器，与网关侧强制校验（routing.ts）保持一致。
-   *  旧版网关不下发此字段 → 一律按 'both' 处理（向后兼容）。非 LLM 恒为 'both'。 */
-  usage?: 'both' | 'translate' | 'summary'
-  /** 调用协议/端点 */
-  protocol?: string
-  /** TTS 专用：音色清单（由网关随目录下发，客户端不再硬编码）。
-   *  lang='*' 表示与语言无关（Supertonic 的 sid 只决定音色，发音由 language 决定）。 */
-  voices?: TtsVoiceOption[]
-}
-
-/** 网关下发的 TTS 音色项。 */
-export interface TtsVoiceOption {
-  /** 传给上游的 voice 取值（MiMo 是中文音色名，Supertonic 是 sid 数字字符串） */
-  id: string
-  /** 适用语言码；'*' = 与语言无关 */
-  lang?: string
-  gender?: string
-}
-
-/** list_remote_models 的返回负载：新版为 { data, updated_at }，旧版直接是数组（兼容） */
-type RemoteModelsPayload = RemoteModelItem[] | { data?: RemoteModelItem[]; updated_at?: string }
-
-function parseRemoteModelsPayload(payload: RemoteModelsPayload): { models: RemoteModelItem[]; updatedAt: string } {
-  if (Array.isArray(payload)) return { models: payload, updatedAt: '' }
-  return { models: payload?.data ?? [], updatedAt: payload?.updated_at ?? '' }
-}
-
-/** 网关 /v1/models 全量列表（供模型选择器下拉） */
-export async function listRemoteModels(): Promise<RemoteModelItem[]> {
-  const payload = await invoke<RemoteModelsPayload>('list_remote_models')
-  return parseRemoteModelsPayload(payload).models
-}
-
-/** 网关 /v1/models 完整目录（含 updated_at，用于轮询变更检测） */
-export async function listRemoteCatalog(): Promise<{ models: RemoteModelItem[]; updatedAt: string }> {
-  const payload = await invoke<RemoteModelsPayload>('list_remote_models')
-  return parseRemoteModelsPayload(payload)
-}
-
-/** 读回各能力的远程模型选择（asr=实时转录用流式模型；asr_offline=历史离线重识别用非流式模型） */
-export async function getRemoteModelChoice(): Promise<{ asr: string; asr_offline: string; translate: string; summary: string; tts: string }> {
-  return invoke('get_remote_model_choice')
-}
-
-/** 设置各能力的远程模型选择（asr_mode 透传网关 mode，用于决定流式/非流式） */
-export async function setRemoteModelChoice(choice: { asr?: string; asr_mode?: string; asr_offline?: string; translate?: string; summary?: string; tts?: string }): Promise<void> {
-  // ⚠️ Tauri v2 命令参数按 camelCase 匹配 Rust 参数名（snake_case）。
-  // 此前一直用 snake_case 传 asr_mode/asr_offline → Rust 侧永远收到 None：
-  // 「流式/非流式判断」与「离线重识别模型」两个字段从未生效（2026-09-20
-  // 音频测试豆包 400 / 会议总结离线识别失败 的共同根因）。
-  return invoke('set_remote_model_choice', {
-    asr: choice.asr ?? null,
-    asrMode: choice.asr_mode ?? null,
-    asrOffline: choice.asr_offline ?? null,
-    translate: choice.translate ?? null,
-    summary: choice.summary ?? null,
-    tts: choice.tts ?? null,
-  })
-}
-
-/** 录音中热切换流式 ASR 引擎（调用前需先持久化新选择：apiSaveTranscriptConfig + 远程模型选择）。
- *  切到远程时把当前真实远程模型 id 一并传给后端（2026-09-28 竞态修复：以显式指定为准）。 */
-export async function switchAsrModel(remoteAsrModel?: string | null): Promise<void> {
-  return invoke('switch_asr_model', { remoteAsrModel: remoteAsrModel ?? null })
-}
-
-// ── 远程 TTS（网关 /v1/audio/speech） ──────────────────────────────────────────
-
-/** 合成一段文本为语音，返回 base64 音频 + MIME 类型。
- *  voice: 音色（可选；缺省走供应商默认音色）
- *  model: 指定远程 TTS 模型（可选；缺省用「远程服务」里选择的 TTS 模型）
- *  instructions: 自然语言指令（可选；MiMo 的风格/情感/语速，或音色设计的音色描述）
- *  language: 文本语言码（可选；**强烈建议传**）—— 网关据此路由到合适的 TTS 模型
- *            （中文→MiMo，其余 31 语种→自建 Supertonic），且 Supertonic 必须靠它才能正确发音 */
 export async function ttsSynthesize(
   text: string,
   voice?: string,
   model?: string,
-  instructions?: string,
   language?: string,
 ): Promise<TtsSynthesisResult> {
   return invoke<TtsSynthesisResult>('tts_synthesize', {
     text,
     voice: voice ?? null,
     model: model ?? null,
-    instructions: instructions ?? null,
     language: language ?? null,
   })
 }
@@ -896,39 +750,7 @@ export function onAudioLevels(callback: (update: AudioLevelUpdate) => void): Pro
   return listen<AudioLevelUpdate>('audio-levels', (event) => callback(event.payload))
 }
 
-// ── 会议总结 ──────────────────────────────────────────────────────────────────
-
-export async function summaryGetConfig(): Promise<SummaryApiConfig | null> {
-  return invoke<SummaryApiConfig | null>('summary_get_config')
-}
-
-export async function summarySaveConfig(config: SummaryApiConfig): Promise<void> {
-  return invoke('summary_save_config', { config })
-}
-
-export async function summaryTestConnection(config: SummaryApiConfig): Promise<string> {
-  return invoke<string>('summary_test_connection', { config })
-}
-
-export async function summaryListModels(config: SummaryApiConfig): Promise<string[]> {
-  return invoke<string[]>('summary_list_models', { config })
-}
-
-/** 通过 API 生成总结；token 流通过 summary-stream 事件推送。 */
-export async function summaryGenerate(
-  requestId: string,
-  config: SummaryApiConfig,
-  prompt: string,
-  options?: { maxTokens?: number; temperature?: number }
-): Promise<void> {
-  return invoke('summary_generate', {
-    requestId,
-    config,
-    prompt,
-    maxTokens: options?.maxTokens ?? null,
-    temperature: options?.temperature ?? null,
-  })
-}
+// ── 会议总结（本地 GGUF） ─────────────────────────────────────────────────────
 
 /** 已注册的本地总结模型列表（按后端优先级排序）。 */
 export async function summaryLocalModels(): Promise<SummaryLocalModelInfo[]> {
@@ -1052,184 +874,7 @@ export function onFloatingBallState(
   return listen<{ visible: boolean }>('floating-ball-state', (event) => callback(event.payload))
 }
 
-// ── 远程推送消息（tips / 公告 / 最新版本） ─────────────────────────────────────
-
-export interface RemoteMessage {
-  id: string
-  type: string
-  /** 展示渠道：footer = 页面底部短信息；startup = 启动时长信息弹窗 */
-  channel?: 'footer' | 'startup'
-  title: string
-  body: string
-  /** 可选图片（data URL 或 http 链接），仅 startup 渠道显示 */
-  image?: string
-  severity: string
-  dismissible: boolean
-  created_at: string
-}
-
-export interface RemoteLatestVersion {
-  version: string
-  release_notes: string
-  download_url: string
-  published_at: string
-}
-
-/** 启动文档（版本化多文档，本地缓存，离线可读）。 */
-export interface NoticeDocument {
-  version: number
-  title: string
-  body: string
-  images: string[]
-  updated_at: string
-}
-
-/** 拉取启动文档列表（最新在第一页）；离线时返回本地缓存。
- *  lang = 界面语言（zh/en/ko/ja），透传网关 ?lang= 取对应语言文档；缓存按语言分文件。 */
-export async function fetchNoticeDocuments(lang?: string): Promise<NoticeDocument[]> {
-  const r = await invoke<{ items: NoticeDocument[] }>('fetch_notice_documents', { lang: lang ?? null })
-  return r.items || []
-}
-
-/** 欢迎弹窗的欢迎词（网关推送，无需鉴权）。 */
-export interface WelcomeMessage {
-  title: string
-  body: string
-  updated_at?: string
-}
-
-/** 拉取欢迎词（GET {server}/v1/welcome?lang=…）；网关未配置/不可达时 reject，前端回退默认欢迎词。 */
-export async function fetchWelcome(lang?: string): Promise<WelcomeMessage> {
-  return invoke<WelcomeMessage>('fetch_welcome', { lang: lang ?? null })
-}
-
-export async function fetchRemoteMessages(lang?: string): Promise<{
-  announcements: RemoteMessage[]
-  latestVersion: RemoteLatestVersion | null
-}> {
-  return invoke('fetch_remote_messages', { lang: lang ?? null })
-}
-
-/** 重要信息推送（顶部横幅）：text 为空串 = 不显示。 */
-export interface ImportantNotice {
-  text: string
-  updated_at: string
-  lang?: string | null
-}
-
-/** 拉取重要信息推送（GET {server}/v1/important-notice?lang=…）；网关未配置/不可达时 reject，前端静默不渲染。 */
-export async function fetchImportantNotice(lang?: string): Promise<ImportantNotice> {
-  return invoke<ImportantNotice>('fetch_important_notice', { lang: lang ?? null })
-}
-
-/** 拉取积分余额（网关 /v1/usage，含低余额预警）。 */
-export async function getRemoteUsage(): Promise<{
-  license: string
-  name: string
-  credits: number
-  low_balance?: boolean
-  threshold?: number
-}> {
-  return invoke('get_remote_usage')
-}
-
-/** 设备绑定自动注册（网关 /v1/register），返回 { api_key, credits, is_new }。 */
-export async function registerDevice(): Promise<{ api_key: string; credits: number; is_new: boolean }> {
-  return invoke('register_device')
-}
-
-/** 兑换码充值（网关 /v1/redeem），返回 { credits, added }。 */
-export async function redeemCode(code: string): Promise<{ credits: number; added: number }> {
-  return invoke('redeem_code', { code })
-}
-
-/** 用户积分流水（网关 /v1/ledger）。 */
-export interface LedgerItem {
-  id: number
-  type: string
-  amount: number
-  balance_after: number
-  remark: string
-  created_at: string
-}
-export async function getRemoteLedger(): Promise<{ items: LedgerItem[] }> {
-  return invoke('get_remote_ledger')
-}
-
-/** 用户按模型消耗汇总（网关 /v1/usage/by-model）。 */
-export interface ModelUsageItem {
-  provider: string
-  model: string
-  kind: string
-  units: number
-  unit: string
-  credits: number
-  cost_cny: number
-  calls: number
-}
-export async function getRemoteUsageByModel(): Promise<{ items: ModelUsageItem[] }> {
-  return invoke('get_remote_usage_by_model')
-}
-
-/** 任务消耗汇总（网关 /v1/usage/tasks）：一次录音 / 一次离线识别 / 一次会议总结各消耗多少。
- *
- *  与「按模型消耗」的区别：按模型看不出「这次录音花了多少」（一次录音有几百次翻译调用），
- *  任务口径把同一次录音的识别 + 翻译 + 总结合成一行，用户一眼能读懂。 */
-export interface TaskUsageBreakdown {
-  kind: string
-  label: string
-  credits: number
-  units: number
-  unit: string
-  calls: number
-  models: string[]
-}
-export interface TaskUsageItem {
-  task_key: string
-  session_id: string
-  task: string
-  started_at: string
-  ended_at: string
-  total_credits: number
-  total_cost_cny: number
-  breakdown: TaskUsageBreakdown[]
-}
-export async function getRemoteUsageTasks(): Promise<{ items: TaskUsageItem[] }> {
-  return invoke('get_remote_usage_tasks')
-}
-
-/** 模型测速（仅测往返延迟，不扣积分）：kind = asr | llm | tts。 */
-export interface SpeedTestResult {
-  kind: string
-  model: string | null
-  ok: boolean
-  ms: number
-  detail?: string
-}
-
-export async function runSpeedTest(kind: 'asr' | 'llm' | 'tts', model?: string): Promise<SpeedTestResult> {
-  return invoke<SpeedTestResult>('run_speed_test', { kind, model: model ?? null })
-}
-
-/** 提交用户反馈（文字 + 可选截图 base64 + 联系方式 + 可选诊断日志）。 */
-export async function submitFeedback(
-  text: string,
-  screenshot?: string | null,
-  contact?: string | null,
-  diagLog?: string | null
-): Promise<void> {
-  return invoke('submit_feedback', {
-    text,
-    screenshot: screenshot ?? null,
-    contact: contact ?? null,
-    diagLog: diagLog ?? null,
-  })
-}
-
-/**
- * 收集客户端诊断日志（脱敏后的日志尾部），供反馈一键附加。
- * 软件发布后我们拿不到用户机器上的日志文件，只能靠这里带上来。
- */
+/** 收集客户端诊断日志（脱敏后的日志尾部）。 */
 export async function collectDiagLog(): Promise<string> {
   return invoke('collect_diag_log')
 }

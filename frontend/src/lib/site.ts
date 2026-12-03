@@ -1,5 +1,4 @@
-/** 项目官网 / 发卡站（独角数卡）：用户可在此购买充值卡给积分充值。
- *  全局共享常量：设置页「关于我们」与欢迎弹窗 P2 领取成功区域共用。 */
+/** 项目官网与法律条款链接常量。 */
 export const OFFICIAL_WEBSITE_URL = 'https://voxmin.top'
 
 /** 官网链接的展示文本（去协议头，短一些） */
@@ -35,8 +34,7 @@ export function termsOfServiceUrl(language: string): string {
  *  留痕用途（上架审核/监管问询时能证明告知与同意的时点），不参与业务逻辑。 */
 export const LEGAL_CONSENT_SETTING_KEY = 'legal.consent_accepted_at'
 
-/** 客服 / 退款 / 换机迁移的联系邮箱。
- *  与《用户协议》《隐私政策》里写的是同一个地址（改这里要同步改 legal/ 下的四份文稿和官网页面）。 */
+/** 联系邮箱。 */
 export const SUPPORT_EMAIL = 'voxmin@qq.com'
 
 /** 最新版完整安装包下载地址（VPS 直供）。

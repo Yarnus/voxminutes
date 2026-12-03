@@ -20,13 +20,6 @@ interface AppState {
   audioLevels: { mic: number; system: number }
   /** VAD 检测到人声但尚未断句（用于「正在识别」提示） */
   vadSpeaking: boolean
-  /**
-   * 识别链路终止原因（2026-09-29）：null = 正常（未录音 / 识别在跑）。
-   * 远程流式 ASR 终止时由 Rust 事件 `transcription-status` 写入：
-   * 'credits'（积分不足）| 'config'（鉴权/配置）| 'unavailable'（重连耗尽）| 'ended'（正常结束，不提示）。
-   * 界面只用来把「● 实时转写中」改成「▲ 识别已停止」，不影响录音本身。
-   */
-  asrStopReason: 'credits' | 'config' | 'unavailable' | 'ended' | null
   /** seq_id → 译文（实时内嵌翻译，最终版） */
   translations: Map<number, string>
   /** seq_id → 流式中的部分译文快照（最终版到达后清除） */
@@ -52,7 +45,6 @@ interface AppState {
   setAsrModelStatus: (s: 'idle' | 'loading' | 'loaded' | 'error') => void
   setRecordingDuration: (s: number) => void
   setMicMuted: (v: boolean) => void
-  setAsrStopReason: (r: 'credits' | 'config' | 'unavailable' | 'ended' | null) => void
   setLatestRecordingId: (id: string | null) => void
   setAudioSpectrum: (v: number[]) => void
   setAudioActive: (v: boolean) => void
@@ -84,7 +76,6 @@ const initialState = {
   audioActive: false,
   audioLevels: { mic: 0, system: 0 },
   vadSpeaking: false,
-  asrStopReason: null,
   translations: new Map<number, string>(),
   partialTranslations: new Map<number, string>(),
   paragraphStarts: {} as Record<number, number>,
@@ -98,8 +89,6 @@ export const useAppStore = create<AppState>()((set) => ({
   ...initialState,
 
   setRecording: (v) => set({ isRecording: v }),
-  // 开始/停止录音时复位识别状态：新一场录音不该背着上一场的「识别已停止」
-  setAsrStopReason: (r) => set({ asrStopReason: r }),
   setPaused: (v) => set({ isPaused: v }),
   setProcessing: (v) => set({ isProcessing: v }),
 

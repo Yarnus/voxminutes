@@ -1,7 +1,6 @@
 'use client'
 
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useRouter } from 'next/navigation'
 import {
   Dialog,
   DialogContent,
@@ -11,18 +10,15 @@ import {
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { useAppStore } from '@/state'
-import { listAudioDevices, getDownloadableModels, getDefaultAudioDevices, openSystemSoundSettings, setTranslationEnabled as ipcSetTranslationEnabled, setTranslationTargetLang as ipcSetTranslationTargetLang, setTranslationEngine as ipcSetTranslationEngine, getRemoteEnabled, summaryGetConfig, warmRemoteStreaming } from '@/services/ipc'
-import { ExternalLink, Mic, MonitorSpeaker, Activity, Cloud, HardDrive } from 'lucide-react'
+import { listAudioDevices, getDownloadableModels, getDefaultAudioDevices, openSystemSoundSettings, setTranslationEnabled as ipcSetTranslationEnabled, setTranslationTargetLang as ipcSetTranslationTargetLang, setTranslationEngine as ipcSetTranslationEngine } from '@/services/ipc'
+import { ExternalLink, Mic, MonitorSpeaker, Activity, HardDrive } from 'lucide-react'
 import { useMessages } from '@/i18n/useMessages'
 import { useLanguageStore } from '@/stores/languageStore'
 import { getTranslateTargetLangs, translateTargetLangLabel, defaultTargetLang } from '@/lib/translateTargetLangs'
-import { availableTranslationEngines, fetchCustomApiConfigured } from '@/lib/translationEngines'
-import { useRemoteModelChoice, remoteModelDisplayName, remoteModelOptionLabel, formatModelPrice } from '@/lib/remoteModelChoice'
-import { pickLangSegment } from '@/lib/langSegment'
+import { availableTranslationEngines } from '@/lib/translationEngines'
 import { ModelSelectCard } from '@/components/models/ModelSelectCard'
-import { AsrModelPicker, useAsrModelOptions, normalizeAsrModelName } from '@/components/models/AsrModelPicker'
+import { AsrModelPicker, useAsrModelOptions } from '@/components/models/AsrModelPicker'
 import { AsrLanguagePicker } from '@/components/models/AsrLanguagePicker'
-import { CreditEstimate } from '@/components/recorder/CreditEstimate'
 import { languageLabel, sortLanguages } from '@/lib/asrLanguages'
 import { AudioTestDialog } from '@/components/recorder/AudioTestDialog'
 import { cn } from '@/lib/utils'
@@ -91,11 +87,7 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
   const [devices, setDevices] = useState<AudioDevice[]>([])
   const [defaults, setDefaults] = useState<DefaultDevicesInfo>({ microphone: null, speaker: null })
   const [translationModels, setTranslationModels] = useState<DownloadableModelInfo[] | null>(null)
-  const [remoteEnabled, setRemoteEnabled] = useState(false)
-  const [customApiConfigured, setCustomApiConfigured] = useState(false)
-  const [customApiInfo, setCustomApiInfo] = useState<{ endpoint: string; model: string } | null>(null)
   const [audioTestOpen, setAudioTestOpen] = useState(false)
-  const router = useRouter()
 
   useEffect(() => {
     getDownloadableModels()
@@ -103,47 +95,31 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
       .catch(() => setTranslationModels([]))
   }, [])
 
-  useEffect(() => {
-    getRemoteEnabled()
-      .then(setRemoteEnabled)
-      .catch(() => setRemoteEnabled(false))
-  }, [])
-
-  // 打开弹窗即提前预热流式识别通道（fire-and-forget，命中 5 分钟缓存时后端是 no-op）：
-  // 用户挑模型的这几秒握手已完成，点「开始」不再白等 ~3.5s。
-  useEffect(() => {
-    if (open) warmRemoteStreaming()
-  }, [open])
-
   const translationEngines = translationModels === null
     ? (['opus', 'hymt2'] as const)
     : availableTranslationEngines(translationModels)
 
   // ASR 模型选项（TAB1 卡片与「记住上次选择」解析共用）
   const asrOptions = useAsrModelOptions()
-  // 远程翻译模型（实时翻译引擎选「远程」时使用）
-  const remoteTranslate = useRemoteModelChoice('translate', { excludeReasoning: true, usage: 'translate' })
-  const selectedRemoteTranslate = remoteTranslate.models.find((m) => m.id === remoteTranslate.value)
 
   const micOptions = useMemo(() => devices.filter((d) => d.device_type === 'Input'), [devices])
   const systemOptions = useMemo(() => devices.filter((d) => d.device_type === 'Output'), [devices])
 
   // 初始模型解析：优先上次选择（localStorage > store selectedModel，需校验仍可选），
-  // 否则按 X-ASR > SenseVoice > 远程 的顺序取默认；都不满足则不选。
+  // 否则按 X-ASR > SenseVoice 的顺序取默认；都不满足则不选。
   const resolvedInitialModel = useMemo(() => {
     let last = ''
     try {
       last = window.localStorage.getItem(LAST_ASR_MODEL_KEY) || ''
     } catch {}
     for (const candidate of [last, selectedModel]) {
-      const n = normalizeAsrModelName(candidate)
-      if (n && asrOptions.isValid(n)) return n
+      if (candidate && asrOptions.isValid(candidate)) return candidate
     }
     return asrOptions.defaultChoice()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [asrOptions.localModels, asrOptions.remoteAvailable, selectedModel])
+  }, [asrOptions.localModels, selectedModel])
 
-  // 用户未手动选择前，跟随解析结果（远程目录/模型列表异步就绪后会自动收敛）
+  // 用户未手动选择前，跟随解析结果
   const effectiveModelName = userPickedRef.current ? modelName : resolvedInitialModel
   const handleModelChange = (name: string) => {
     userPickedRef.current = true
@@ -151,12 +127,8 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
   }
 
   const isXAsr = effectiveModelName.startsWith('x-asr-')
-  const isRemote = normalizeAsrModelName(effectiveModelName) === 'remote'
-  // 远程 ASR 不依赖本地模型下载，只要开关开启且已选远程模型即可开始
   const canStart = effectiveModelName
-    ? isRemote
-      ? asrOptions.remoteAvailable && !!asrOptions.remoteAsr.value
-      : asrOptions.localModels.some((m) => m.name === effectiveModelName && m.status !== 'Missing')
+    ? asrOptions.localModels.some((m) => m.name === effectiveModelName && m.status !== 'Missing')
     : false
 
   // 识别语言候选：**按当前 ASR 模型过滤**（各模型支持语言不同）。
@@ -204,11 +176,6 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
     setMicMuted(true)
     listAudioDevices().then(setDevices).catch(() => setDevices([]))
     getDefaultAudioDevices().then(setDefaults).catch(() => {})
-    // 自定义 API 引擎可用性与展示信息（endpoint · model）
-    fetchCustomApiConfigured().then(setCustomApiConfigured).catch(() => setCustomApiConfigured(false))
-    summaryGetConfig()
-      .then((c) => setCustomApiInfo(c ? { endpoint: c.endpoint, model: c.model } : null))
-      .catch(() => setCustomApiInfo(null))
     // 当前目标语言若已不在可选项内（引擎变化），回退默认目标并写回后端
     const cur = useAppStore.getState().translateTargetLang
     const eng = useAppStore.getState().translationEngine
@@ -235,9 +202,7 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
     })
   }
 
-  // 音频测试：后端 audio_test 只认 qwen3-asr-remote 前缀，把占位名 'remote' 映射过去
-  // （与 useRecorder.startRecording 的映射保持一致）；本地模型名原样传。
-  const audioTestModelName = effectiveModelName === 'remote' ? 'qwen3-asr-remote' : effectiveModelName
+  const audioTestModelName = effectiveModelName
   const audioTestModelDisplay = asrOptions.label(effectiveModelName)
 
   const tabCls = (key: SetupTab) =>
@@ -285,7 +250,6 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
                 scene="realtime"
                 language={language}
                 onLanguageChange={handleLanguageChange}
-                showLanguagePicker={false}
               />
             </section>
           )}
@@ -357,65 +321,6 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
                     onClick={() => handleEngineChange('opus')}
                   />
                 )}
-                {/* 远程/自定义组（中性底色分区，整组跨两列；内部卡片同样 2 列铺满） */}
-                <div className="sm:col-span-2 flex flex-col gap-2 rounded-lg border border-border/60 bg-muted/30 p-2.5">
-                  <span className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
-                    <Cloud className="h-4 w-4 shrink-0" />
-                    <span className="whitespace-nowrap">{t.recAsrGroupRemote}</span>
-                    <span className="whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">{t.recBadgeRemote}</span>
-                  </span>
-                  {remoteEnabled && remoteTranslate.models.length > 0 && (
-                    <select
-                      className={selectCls}
-                      value={remoteTranslate.value}
-                      onChange={(e) => remoteTranslate.set(e.target.value)}
-                    >
-                      {remoteTranslate.models.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {remoteModelOptionLabel(m, t)}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {remoteEnabled && remoteTranslate.models.length > 0 && selectedRemoteTranslate && (
-                      <ModelSelectCard
-                        title={remoteModelDisplayName(selectedRemoteTranslate)}
-                        badges={[
-                          { text: t.recBadgeRemote, tone: 'remote' as const },
-                          ...(selectedRemoteTranslate.recommended
-                            ? [{ text: t.recRecommended.trim(), tone: 'recommended' as const }]
-                            : []),
-                        ]}
-                        tags={selectedRemoteTranslate.tags}
-                        languages={
-                          selectedRemoteTranslate.languages
-                            ? t.recLangSupported.replace('{list}', pickLangSegment(selectedRemoteTranslate.languages, home))
-                            : undefined
-                        }
-                        collapsibleLanguages
-                        priceLabel={formatModelPrice(selectedRemoteTranslate, t)}
-                        active={translationEngine === 'remote'}
-                        onClick={() => handleEngineChange('remote')}
-                      />
-                    )}
-                    {/* 自定义 API 卡片始终显示（未配置时点击跳转「设置 → 自定义 LLM」配置） */}
-                    <ModelSelectCard
-                      title={t.recEngineCustomApi}
-                      description={
-                        customApiConfigured && customApiInfo
-                          ? [customApiInfo.endpoint, customApiInfo.model].filter(Boolean).join(' · ')
-                          : t.trCustomApiNotConfigured
-                      }
-                      badges={[{ text: t.recEngineCustomApi, tone: 'remote' }]}
-                      active={translationEngine === 'custom-api'}
-                      onClick={() => {
-                        if (customApiConfigured) handleEngineChange('custom-api')
-                        else router.push('/settings?tab=customApi')
-                      }}
-                    />
-                  </div>
-                </div>
               </div>
             </section>
           )}
@@ -504,13 +409,7 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
             supported={supportedAsrLangs}
             showSupported={false}
           />
-          {/* 余额预估：放在「开始录音」同一行、按钮左侧的空白处（2026-10-02 用户要求）——
-              原来贴在模型列表下方，离"够不够录、能录多久"这件事太远。
-              用 ml-auto 把「提示 + 按钮」这一组整体推到右边，提示就落在按钮左边的留白里；
-              不放 justify-between 是因为那会把提示挤到整行正中，离按钮太远。
-              只有「已选远程模型」时才渲染，拉不到余额就整块消失，不影响开始录音。 */}
           <div className="ml-auto flex items-center gap-3">
-            <CreditEstimate value={effectiveModelName} />
             <div className="flex items-center gap-2">
               <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>
                 {t.comCancel}
@@ -545,8 +444,6 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
       modelDisplayName={audioTestModelDisplay}
       asrValue={effectiveModelName}
       onAsrChange={handleModelChange}
-      remoteAsrValue={asrOptions.remoteAsr.value}
-      onRemoteAsrChange={asrOptions.remoteAsr.set}
       devices={devices}
       micDevice={micDevice}
       systemDevice={systemDevice}

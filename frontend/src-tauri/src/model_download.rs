@@ -632,6 +632,13 @@ fn is_installed(models_dir: &Path, model: &DownloadableModel) -> bool {
     model.required_files.iter().all(|f| dir.join(f).exists())
 }
 
+/// Check whether a registered downloadable model is installed under `models_dir`.
+pub(crate) fn is_model_installed_in(models_dir: &Path, model_id: &str) -> bool {
+    find_model(model_id)
+        .map(|m| is_installed(models_dir, m))
+        .unwrap_or(false)
+}
+
 async fn run_download<R: Runtime>(
     app: &AppHandle<R>,
     model: &DownloadableModel,

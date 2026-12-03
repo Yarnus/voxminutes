@@ -24,7 +24,7 @@ export const HYMT2_TARGET_LANGS = [
  *  LLM 类引擎（Hy-MT2 / 远程网关 / 自定义 API）支持 13 种语言互译（与后端
  *  translation/llm.rs 的 SUPPORTED_TARGET_LANGS 对齐）；本地 OPUS-MT 只有中英。 */
 export function getTranslateTargetLangs(engine: TranslationEngine): string[] {
-  return engine === 'hymt2' || engine === 'remote' || engine === 'custom-api'
+  return engine === 'hymt2'
     ? [...HYMT2_TARGET_LANGS]
     : [...OPUS_TARGET_LANGS]
 }

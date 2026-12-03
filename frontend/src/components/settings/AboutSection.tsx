@@ -7,29 +7,13 @@ import { Button } from '@/components/ui/button'
 import { SettingsSection } from './SettingsSection'
 import { useMessages } from '@/i18n/useMessages'
 import { useLanguageStore } from '@/stores/languageStore'
-import { fetchRemoteMessages, openExternalUrl } from '@/services/ipc'
-import { pickLangSegment } from '@/lib/langSegment'
+import { openExternalUrl, getBuildInfo } from '@/services/ipc'
 import { OFFICIAL_WEBSITE_URL, LATEST_DOWNLOAD_URL, privacyPolicyUrl, termsOfServiceUrl } from '@/lib/site'
 import { progressPercent, useAppUpdater } from '@/hooks/useAppUpdater'
-import { getBuildInfo } from '@/services/ipc'
 
-// 官网地址已挪到 @/lib/site 共享（欢迎弹窗 P2 也用）；保留再导出兼容旧引用
 export { OFFICIAL_WEBSITE_URL }
 
-/** 简单的 semver 比较：a > b 返回 true（与 UpdateBanner 口径一致）。 */
-function isNewer(a: string, b: string): boolean {
-  const pa = a.split('.').map((n) => parseInt(n, 10) || 0)
-  const pb = b.split('.').map((n) => parseInt(n, 10) || 0)
-  const len = Math.max(pa.length, pb.length)
-  for (let i = 0; i < len; i++) {
-    const x = pa[i] || 0
-    const y = pb[i] || 0
-    if (x !== y) return x > y
-  }
-  return false
-}
-
-/** 设置页「关于我们」：版本号 / 本版本新增功能（占位） / 检查更新 / 访问官网。 */
+/** 设置页「关于我们」：版本号 / 本版本新增功能 / 检查更新 / 访问官网。 */
 export function AboutSection() {
   const t = useMessages()
   const lang = useLanguageStore((s) => s.language)
@@ -189,7 +173,7 @@ export function AboutSection() {
           )}
         </div>
 
-        {/* 访问官网（发卡站，可购买充值卡） */}
+        {/* 访问官网 */}
         <div className="flex items-center gap-3 rounded-md border border-border/60 px-3 py-2.5">
           <Button
             variant="outline"

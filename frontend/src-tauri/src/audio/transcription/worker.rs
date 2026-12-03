@@ -59,11 +59,8 @@ pub fn start_transcription_task_with_engine<R: Runtime>(
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
     engine: TranscriptionEngine,
 ) -> tokio::task::JoinHandle<()> {
-    let m = super::x_asr_provider::current_xasr_sequence()
-        .max(super::remote_asr_streaming_provider::current_remote_stream_sequence())
-        .max(super::flow::current_flow_sequence());
+    let m = super::x_asr_provider::current_xasr_sequence().max(super::flow::current_flow_sequence());
     super::x_asr_provider::set_xasr_sequence(m);
-    super::remote_asr_streaming_provider::set_remote_stream_sequence(m);
     super::flow::set_flow_sequence(m);
     start_transcription_task_impl(app, transcription_receiver, Some(engine), false)
 }
@@ -153,24 +150,6 @@ async fn transcription_body<R: Runtime>(
                 }
             }
             error!("X-ASR provider downcast failed — falling back to chunk mode (will fail)");
-        }
-
-        // ── 远程流式 ASR branch（真·实时，走网关 WebSocket） ──
-        if engine_name == "Remote ASR Streaming" {
-            info!("🌐 远程流式 ASR detected — entering streaming mode");
-            if reset_session {
-                super::remote_asr_streaming_provider::reset_remote_stream_sequence();
-            }
-            if let TranscriptionEngine::Provider(provider_arc) = &transcription_engine {
-                if let Some(remote_stream) = provider_arc.as_any().downcast_ref::<super::remote_asr_streaming_provider::RemoteAsrStreamingProvider>() {
-                    remote_stream.run_streaming(transcription_receiver, app).await;
-                    info!("🌐 远程流式 ASR streaming task completed");
-                    return;
-                }
-            }
-            error!(
-                "远程流式 ASR provider downcast failed — falling back to chunk mode (will fail)"
-            );
         }
 
         // Single worker mode for ordered emission

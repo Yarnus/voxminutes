@@ -6,7 +6,7 @@ import { createPortal } from 'react-dom'
 import { toast } from 'sonner'
 import { Mic, Square, Pause, Play, MicOff, Speaker, Languages, Captions, Info } from 'lucide-react'
 import { useAppStore } from '@/state'
-import { useRecorder, REMOTE_ASR_PLACEHOLDER } from '@/hooks/useRecorder'
+import { useRecorder } from '@/hooks/useRecorder'
 import { useAudioLevel } from '@/hooks/useAudioLevel'
 import {
   sherpaOnnxGetModels,
@@ -26,7 +26,6 @@ import {
   setTranslationEngine as ipcSetTranslationEngine,
   setTranslationHomeLang,
   toggleSubtitleWindow,
-  getRemoteEnabled,
   apiGetSettings,
   apiSaveSetting,
 } from '@/services/ipc'
@@ -37,9 +36,7 @@ import { RecordingSetupDialog, type RecordingSetup } from './RecordingSetupDialo
 import { useMessages } from '@/i18n/useMessages'
 import { useLanguageStore } from '@/stores/languageStore'
 import { getTranslateTargetLangs, translateTargetLangLabel, defaultTargetLang } from '@/lib/translateTargetLangs'
-import { availableTranslationEngines, fetchCustomApiConfigured } from '@/lib/translationEngines'
-import { useRemoteModelChoice, remoteModelDisplayName, formatModelPrice } from '@/lib/remoteModelChoice'
-import { pickLangSegment } from '@/lib/langSegment'
+import { availableTranslationEngines } from '@/lib/translationEngines'
 import { cn } from '@/lib/utils'
 import type { ModelInfo, TranslationEngine, DownloadableModelInfo } from '@/types'
 
@@ -66,28 +63,11 @@ function useRecorderInit() {
       .then(async (list) => {
         try {
           const cfg = await apiGetTranscriptConfig()
-          if (cfg?.model) {
-            // 远程占位名（qwen3-asr-remote*）不在本地模型列表里，需单独识别——
-            // 否则会被下面的 firstAvailable 兜底成 X-ASR，导致信息卡显示与实际引擎不符
-            const isRemoteCfg =
-              cfg.provider === 'remote-qwen3-asr' || cfg.model.startsWith('qwen3-asr-remote')
-            if (isRemoteCfg || list.some((m) => m.name === cfg.model)) {
-              setSelectedModel(cfg.model)
-              return
-            }
+          if (cfg?.model && list.some((m) => m.name === cfg.model && m.status !== 'Missing')) {
+            setSelectedModel(cfg.model)
+            return
           }
         } catch {}
-        // ── 默认选中谁（用户 2026-09-30 明确的四档规则）────────────────────
-        //   1. 上次选过且仍然可用        → 用它（上面的 cfg 分支已 return）
-        //   2. 远程服务已开启            → 选推荐的远程流式模型
-        //   3. 否则                      → 第一个【已安装】的本地模型
-        //   4. 都没有                    → 不选（此前会回退到 DEFAULT_ASR_MODEL，
-        //      而那是个**没下载**的模型名，新机器上等于默认选了个用不了的模型）
-        const remoteOn = await getRemoteEnabled().catch(() => false)
-        if (remoteOn) {
-          setSelectedModel(REMOTE_ASR_PLACEHOLDER)
-          return
-        }
         const firstAvailable = list.find((m) => !m.hidden && !m.is_remote && m.status !== 'Missing')
         setSelectedModel(firstAvailable?.name ?? '')
       })
@@ -130,10 +110,8 @@ function useRecorderInit() {
           .then((list) => {
             setModels(list)
             // 若当前未选中任何可用模型，自动选中第一个已下载的
-            // （远程占位名不在本地列表里但同样是有效选择，不能因此被改回本地模型）
             const cur = useAppStore.getState().selectedModel
-            const isRemoteSel = cur === 'remote' || cur.startsWith('qwen3-asr-remote')
-            const stillAvailable = isRemoteSel || list.some((m) => m.name === cur && m.status !== 'Missing')
+            const stillAvailable = list.some((m) => m.name === cur && m.status !== 'Missing')
             if (!stillAvailable) {
               const first = list.find((m) => !m.hidden && !m.is_remote && m.status !== 'Missing')
               if (first) setSelectedModel(first.name)
@@ -177,56 +155,27 @@ export function RecorderControls() {
   const infoBtnRef = useRef<HTMLButtonElement | null>(null)
   const [infoPos, setInfoPos] = useState<{ left: number; top: number } | null>(null)
   const [translationModels, setTranslationModels] = useState<DownloadableModelInfo[] | null>(null)
-  const [remoteEnabled, setRemoteEnabled] = useState(false)
-  const [customApiConfigured, setCustomApiConfigured] = useState(false)
   const home = useLanguageStore((s) => s.language)
 
-  // 当前远程语音识别模型选择（录音信息区显示用）
-  const remoteAsr = useRemoteModelChoice('asr')
-  // 录音中切换翻译模型：远程部分列出全部具体翻译模型（排除推理模型，与录音前设置弹窗同一口径）
-  const remoteTranslate = useRemoteModelChoice('translate', { excludeReasoning: true, usage: 'translate' })
-
-  // ── 录音中热切换流式 ASR 模型（流式↔流式：X-ASR / 远程流式）──
+  // ── 录音中热切换本地流式 ASR 模型（X-ASR）──
   const [asrSwitching, setAsrSwitching] = useState(false)
-  const isRemoteAsrSelected = selectedModel === 'remote' || selectedModel.startsWith('qwen3-asr-remote')
-  const currentAsrIsStreaming = isRemoteAsrSelected || selectedModel.startsWith('x-asr-')
-  // 下拉选项：本地仅流式 X-ASR（SenseVoice 是 VAD 伪实时，不支持录音中切换）+ 远程流式
+  const currentAsrIsStreaming = selectedModel.startsWith('x-asr-')
   const localStreamingModels = localModels.filter(
     (m) => m.name.startsWith('x-asr-') && m.status !== 'Missing'
   )
-  const asrSwitchValue = isRemoteAsrSelected ? `remote:${remoteAsr.value}` : selectedModel
 
   const handleAsrSwitch = async (v: string) => {
     if (asrSwitching) return
     const prevModel = selectedModel
-    const prevRemoteId = remoteAsr.value
     setAsrSwitching(true)
     try {
-      // 先持久化新选择（后端切换命令读的就是这份配置）。
-      // remoteAsr.set 内部已带 asr_mode 持久化（远端模型选择走全局 store），
-      // 这里不再重复调 IPC，避免两份写入互相覆盖。
-      // 但真实远程模型 id 仍随 apiSaveTranscriptConfig/switchAsrModel 显式传给后端
-      // （2026-09-28 竞态修复：set 的持久化是异步的，切换命令不能赌它已落盘）。
-      if (v.startsWith('remote:')) {
-        const id = v.slice('remote:'.length)
-        remoteAsr.set(id)
-        await apiSaveTranscriptConfig('remote-qwen3-asr', 'qwen3-asr-remote', null, id)
-      } else {
-        await apiSaveTranscriptConfig('x-asr', v, null)
-      }
-      // 再触发后端热切换（录音管线不动，只重启转写子系统）
-      await switchAsrModel(v.startsWith('remote:') ? v.slice('remote:'.length) : null)
-      useAppStore.getState().setSelectedModel(v.startsWith('remote:') ? 'qwen3-asr-remote' : v)
+      await apiSaveTranscriptConfig('x-asr', v, null)
+      await switchAsrModel()
+      useAppStore.getState().setSelectedModel(v)
       toast.success(t.recAsrSwitched)
     } catch (e) {
-      // 切换失败：回滚持久化配置与界面选择，仍在跑的旧引擎不受影响
       try {
-        if (prevModel === 'remote' || prevModel.startsWith('qwen3-asr-remote')) {
-          if (prevRemoteId) remoteAsr.set(prevRemoteId)
-          await apiSaveTranscriptConfig('remote-qwen3-asr', 'qwen3-asr-remote', null, prevRemoteId || null)
-        } else {
-          await apiSaveTranscriptConfig(prevModel.startsWith('x-asr-') ? 'x-asr' : 'sherpaonnx', prevModel, null)
-        }
+        await apiSaveTranscriptConfig(prevModel.startsWith('x-asr-') ? 'x-asr' : 'sherpaonnx', prevModel, null)
       } catch {}
       useAppStore.getState().setSelectedModel(prevModel)
       toast.error(t.recAsrSwitchFailed.replace('{error}', e instanceof Error ? e.message : String(e)))
@@ -239,17 +188,7 @@ export function RecorderControls() {
     getDownloadableModels()
       .then(setTranslationModels)
       .catch(() => setTranslationModels([]))
-    getRemoteEnabled()
-      .then(setRemoteEnabled)
-      .catch(() => setRemoteEnabled(false))
   }, [])
-
-  // 自定义 API 引擎是否在引擎下拉中显示（开启翻译时刷新一次，设置页改动后可见）
-  useEffect(() => {
-    fetchCustomApiConfigured()
-      .then(setCustomApiConfigured)
-      .catch(() => setCustomApiConfigured(false))
-  }, [translateEnabled])
 
   // 未加载完成时先显示全部引擎，加载后按已下载过滤
   const translationEngines = translationModels === null
@@ -290,23 +229,13 @@ export function RecorderControls() {
     }
   }
 
-  // 翻译模型下拉：本地引擎（opus/hymt2）与自定义 API 原样；远程展开为具体模型（remote:<id>）。
-  // 选远程项时先持久化远程子模型选择（全局 store，与其他使用处同步），再切引擎到 remote。
   const handleTranslateModelSelect = (v: string) => {
-    if (v.startsWith('remote:')) {
-      remoteTranslate.set(v.slice('remote:'.length))
-      if (translationEngine !== 'remote') handleEngineChange('remote')
-    } else {
-      handleEngineChange(v as TranslationEngine)
-    }
+    handleEngineChange(v as TranslationEngine)
   }
-  const translateModelValue =
-    translationEngine === 'remote' ? `remote:${remoteTranslate.value}` : translationEngine
+  const translateModelValue = translationEngine
   const translateModelOptionValues = [
     ...(translationEngines.includes('opus') ? ['opus'] : []),
     ...(translationEngines.includes('hymt2') ? ['hymt2'] : []),
-    ...(remoteEnabled ? remoteTranslate.models.map((m) => `remote:${m.id}`) : []),
-    ...(customApiConfigured ? ['custom-api'] : []),
   ]
 
   // 目标语言选项按引擎动态生成（全量，不排除 home）；zh/en 沿用既有文案，其余用语言名
@@ -328,20 +257,10 @@ export function RecorderControls() {
     // 结果是「在确认弹窗里换了模型但没真按开始录音」= 选择丢失（用户 2026-09-30 反馈）。
     // 这里改成确认时就写，做到「没开始录音也记住」。
     if (setup.modelName) {
-      // ⚠️ 必须先归一化（2026-10-02 真机 bug）：
-      //   AsrModelPicker 会把模型名归一化成字面量 'remote'
-      //   （见 AsrModelPicker.normalizeAsrModelName），而这里原先直接拿它去
-      //   startsWith('qwen3-asr-remote') → **判成非远程** → 存成
-      //   provider='sherpaonnx', model='remote' 这种错配，
-      //   下次启动本地引擎就会去加载一个名叫 "remote" 的本地模型，必然失败。
-      //   日志实证：api_save_transcript_config called (native): provider='sherpaonnx', model='remote'
-      const normalized = setup.modelName === 'remote' ? REMOTE_ASR_PLACEHOLDER : setup.modelName
-      const isRemote = normalized.startsWith(REMOTE_ASR_PLACEHOLDER)
       apiSaveTranscriptConfig(
-        isRemote ? 'remote-qwen3-asr' : normalized.startsWith('x-asr-') ? 'x-asr' : 'sherpaonnx',
-        normalized,
-        null,
-        isRemote ? remoteAsr.value || null : null
+        setup.modelName.startsWith('x-asr-') ? 'x-asr' : 'sherpaonnx',
+        setup.modelName,
+        null
       ).catch(() => {})
     }
     startRecording({
@@ -378,57 +297,26 @@ export function RecorderControls() {
   }, [infoOpen])
 
   // 信息展示卡数据（selectedModel 在 startRecording 时已回写为实际使用的模型）
-  const isRemoteModel = selectedModel === 'remote' || selectedModel.startsWith('qwen3-asr-remote')
-  const selectedRemoteAsr = remoteAsr.models.find((mm) => mm.id === remoteAsr.value)
-  const infoModelDisplay = isRemoteModel
-    ? selectedRemoteAsr
-      ? remoteModelDisplayName(selectedRemoteAsr)
-      : t.recRemoteModel
-    : selectedModel === 'x-asr-480ms'
+  const infoModelDisplay =
+    selectedModel === 'x-asr-480ms'
       ? t.recModelXAsr + t.mdLocalSuffix
       : selectedModel === 'sense-voice'
         ? t.recModelSenseVoice + t.mdLocalSuffix
         : selectedModel || t.recNoModel
-  const infoModeLabel = isRemoteModel
-    ? selectedRemoteAsr?.mode === 'streaming'
-      ? t.recBadgeStreaming
-      : t.recBadgeBatch
-    : selectedModel.startsWith('x-asr-')
-      ? t.recBadgeStreaming
-      : t.recBadgeBatch
-  // 支持语言：远程取网关目录下发的 languages（四段式按界面语言取段）；本地用既有文案
-  const infoModelLangs = isRemoteModel
-    ? pickLangSegment(selectedRemoteAsr?.languages?.trim() || '', home)
-    : selectedModel.startsWith('x-asr-')
-      ? t.recLangsXAsr
-      : selectedModel === 'sense-voice'
-        ? t.recLangsSenseVoice
-        : ''
-  // 模型简介：远程用网关显示名+计费说明；本地用既有介绍文案
-  const infoModelDesc = isRemoteModel
-    ? selectedRemoteAsr
-      ? `${t.recBadgeRemote} · ${formatModelPrice(selectedRemoteAsr, t)}`
+  const infoModeLabel = selectedModel.startsWith('x-asr-') ? t.recBadgeStreaming : t.recBadgeBatch
+  const infoModelLangs = selectedModel.startsWith('x-asr-')
+    ? t.recLangsXAsr
+    : selectedModel === 'sense-voice'
+      ? t.recLangsSenseVoice
       : ''
-    : selectedModel.startsWith('x-asr-')
-      ? t.recXAsrDesc
-      : selectedModel === 'sense-voice'
-        ? t.recSenseVoiceDesc
-        : ''
-  const infoEngineLabel =
-    translationEngine === 'opus'
-      ? t.recEngineOpus
-      : translationEngine === 'hymt2'
-        ? t.recEngineHymt2
-        : translationEngine === 'remote'
-          ? t.recEngineRemote
-          : t.recEngineCustomApi
+  const infoModelDesc = selectedModel.startsWith('x-asr-')
+    ? t.recXAsrDesc
+    : selectedModel === 'sense-voice'
+      ? t.recSenseVoiceDesc
+      : ''
+  const infoEngineLabel = translationEngine === 'hymt2' ? t.recEngineHymt2 : t.recEngineOpus
   const infoTargetLang =
     targetLangOptions.find((o) => o.code === translateTargetLang)?.name || translateTargetLang
-  const infoRemoteStatus = !remoteEnabled
-    ? t.recInfoRemoteDisabled
-    : remoteAsr.models.length > 0
-      ? t.recInfoRemoteOnline
-      : t.recInfoRemoteOffline
 
   return (
     <div className="flex flex-col gap-3 shrink-0">
@@ -466,12 +354,12 @@ export function RecorderControls() {
             <label className="text-xs text-muted-foreground px-0.5">{t.recAsrSwitchLabel}</label>
             <select
               className="h-8 w-[120px] rounded-md border border-input bg-background px-2 text-xs shadow-sm focus:outline-none disabled:opacity-60"
-              value={asrSwitchValue}
+              value={selectedModel}
               disabled={asrSwitching || !currentAsrIsStreaming}
               title={currentAsrIsStreaming ? undefined : t.recAsrSwitchStreamingOnly}
               onChange={(e) => {
                 const v = e.target.value
-                if (v && v !== asrSwitchValue) void handleAsrSwitch(v)
+                if (v && v !== selectedModel) void handleAsrSwitch(v)
               }}
             >
               {localStreamingModels.map((m) => (
@@ -480,15 +368,8 @@ export function RecorderControls() {
                   {t.mdLocalSuffix}
                 </option>
               ))}
-              {remoteEnabled &&
-                remoteAsr.models.map((m) => (
-                  <option key={m.id} value={`remote:${m.id}`}>
-                    {remoteModelDisplayName(m)}
-                  </option>
-                ))}
-              {/* 兜底：当前值不在选项里（如远程目录未加载完）时显示占位，避免 select 空白 */}
-              {![...localStreamingModels.map((m) => m.name), ...remoteAsr.models.map((m) => `remote:${m.id}`)].includes(asrSwitchValue) && (
-                <option value={asrSwitchValue}>{asrSwitchValue}</option>
+              {!localStreamingModels.some((m) => m.name === selectedModel) && (
+                <option value={selectedModel}>{selectedModel}</option>
               )}
             </select>
             {asrSwitching && <span className="text-xs text-muted-foreground px-0.5">{t.recAsrSwitching}</span>}
@@ -537,22 +418,8 @@ export function RecorderControls() {
                 >
                   {translationEngines.includes('opus') && <option value="opus">{t.recEngineOpus}</option>}
                   {translationEngines.includes('hymt2') && <option value="hymt2">{t.recEngineHymt2}</option>}
-                  {/* 远程翻译模型逐个列出（display_name），不再是笼统的一个「远程模型」 */}
-                  {remoteEnabled && remoteTranslate.models.length > 0 && (
-                    <optgroup label={t.recAsrGroupRemote}>
-                      {remoteTranslate.models.map((m) => (
-                        <option key={m.id} value={`remote:${m.id}`}>
-                          {remoteModelDisplayName(m)}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {customApiConfigured && <option value="custom-api">{t.recEngineCustomApi}</option>}
-                  {/* 兜底：当前值不在选项里（如远程目录未加载完）时显示占位，避免 select 空白 */}
                   {!translateModelOptionValues.includes(translateModelValue) && (
-                    <option value={translateModelValue}>
-                      {translationEngine === 'remote' ? t.recEngineRemote : translateModelValue}
-                    </option>
+                    <option value={translateModelValue}>{translateModelValue}</option>
                   )}
                 </select>
               </div>
@@ -622,10 +489,6 @@ export function RecorderControls() {
               <p className="break-all" title={defaultDevices.speaker || t.recNoDevice}>
                 <span className="font-medium text-foreground">{t.recLabelSpeaker}</span>
                 {defaultDevices.speaker || t.recNoDevice}
-              </p>
-              <p>
-                <span className="font-medium text-foreground">{t.recInfoRemoteLabel}: </span>
-                {infoRemoteStatus}
               </p>
             </div>,
             document.body

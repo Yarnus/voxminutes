@@ -105,52 +105,8 @@ impl DurationModel {
     }
 }
 
-/// 远程离线（批量）模型的耗时模型。数值来自 2026-09-22 线上多轮实测。
-fn remote_offline_model(model_id: &str) -> DurationModel {
-    if model_id.contains("filetrans") {
-        // qwen 异步文件转写：提交 + 3s 轮询，364s 音频实测 37.6s
-        DurationModel {
-            fixed_secs: 15.0,
-            rtf: 0.06,
-        }
-    } else if model_id.contains("doubao") {
-        // 豆包录音文件识别：364s 音频实测 33.5s（带语种提示）
-        DurationModel {
-            fixed_secs: 3.0,
-            rtf: 0.09,
-        }
-    } else if model_id.contains("deepgram") {
-        // Deepgram 批量：直连无跨境腿，364s 实测 10.6s
-        DurationModel {
-            fixed_secs: 1.5,
-            rtf: 0.025,
-        }
-    } else if model_id.contains("mimo") {
-        // MiMo 批量：43.5s 实测 7.5s（固定开销占比高），194s 实测 13s
-        DurationModel {
-            fixed_secs: 5.0,
-            rtf: 0.05,
-        }
-    } else {
-        // 未知远程模型：保守（宁可进度走得慢，也不要「看着卡死」）
-        DurationModel {
-            fixed_secs: 5.0,
-            rtf: 0.3,
-        }
-    }
-}
-
 /// Default duration model when no benchmark is available.
-fn default_duration_model(model: Option<&str>, provider: Option<&str>) -> DurationModel {
-    let is_remote = provider == Some("remote")
-        || model
-            .map(|m| m.starts_with("qwen3-asr-remote"))
-            .unwrap_or(false);
-    if is_remote {
-        // 前端传的是占位名 qwen3-asr-remote，按后端「离线远程模型」的真实选择取模型
-        let offline = crate::audio::transcription::get_remote_asr_offline_model();
-        return remote_offline_model(&offline);
-    }
+fn default_duration_model(model: Option<&str>) -> DurationModel {
     if model.map(|m| m.starts_with("x-asr-")).unwrap_or(false) {
         DurationModel {
             fixed_secs: 0.3,
@@ -607,40 +563,33 @@ async fn run_retranscription<R: Runtime>(
         }
         resolved
     };
-    // 记录本次离线识别实际使用的模型（metadata.json / 历史页展示用）——在 model 被移动前算好
+    // 记录本次离线识别实际使用的本地模型（metadata.json / 历史页展示用）
     let model_used_for_metadata = model
         .as_deref()
         .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty() && !m.starts_with("qwen3-asr-remote"))
-        .unwrap_or_else(crate::audio::transcription::get_remote_asr_offline_model);
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "sense-voice".to_string());
     let folder_path = PathBuf::from(&meeting_folder_path);
     let audio_path = find_audio_file(&folder_path)?;
 
     info!("Starting retranscription for meeting {}", meeting_id);
 
-    // Early validation: if remote ASR is requested, check endpoint is configured BEFORE
-    // spending time on audio decoding and VAD processing.
-    let is_remote = provider.as_deref() == Some("remote")
+    if provider.as_deref() == Some("remote")
         || model
             .as_deref()
-            .map(|m| m.starts_with("qwen3-asr-remote"))
-            .unwrap_or(false);
+            .map(|m| m == "remote" || m.starts_with("qwen3-asr-remote"))
+            .unwrap_or(false)
+    {
+        return Err(anyhow!(
+            "不支持远程语音识别，请选择本地模型（SenseVoice / X-ASR）。"
+        ));
+    }
     let is_xasr = model
         .as_deref()
         .map(|m| m.starts_with("x-asr-"))
         .unwrap_or(false);
-    if is_remote {
-        let endpoint = crate::audio::transcription::effective_remote_endpoint();
-        if endpoint.is_empty() {
-            // 内置默认地址兜底下实际不可达，保留作防御
-            return Err(anyhow!(
-                "Remote ASR endpoint not configured. Please set the remote ASR URL in Settings."
-            ));
-        }
-        info!("Using remote ASR for retranscription: {}", endpoint);
-    }
 
-    let dur_model = default_duration_model(model.as_deref(), provider.as_deref());
+    let dur_model = default_duration_model(model.as_deref());
     // 前端可传 estimated_rtf 覆盖斜率（历史行为），固定开销仍用模型内置值
     let rtf = estimated_rtf.unwrap_or(dur_model.rtf);
     info!(
@@ -765,8 +714,8 @@ async fn run_retranscription<R: Runtime>(
     let vad_start = Instant::now();
 
     // Local SenseVoice uses a tuned, more sensitive VAD pass (see constants);
-    // remote / X-ASR keep the previous defaults.
-    let (vad_redemption_ms, vad_thresholds) = if is_remote || is_xasr {
+    // X-ASR keeps the previous defaults.
+    let (vad_redemption_ms, vad_thresholds) = if is_xasr {
         (VAD_REDEMPTION_TIME_MS, None)
     } else {
         (LOCAL_VAD_REDEMPTION_TIME_MS, Some(LOCAL_VAD_THRESHOLDS))
@@ -819,14 +768,6 @@ async fn run_retranscription<R: Runtime>(
         return Err(anyhow!("No speech detected in audio file"));
     }
 
-    // 远程批量：3 分钟/段。两个理由：
-    //  ① 内联 base64 上游（MiMo 的 input_audio.data）有 10MB 上限——16kHz 单声道 WAV
-    //     3 分钟 = 5.76MB（base64 后 ≈7.7MB）安全；6 分钟 = 11.2MB（base64 15MB）必被拒，
-    //     2026-09-22 实测 MiMo 正是报 `input_audio.data exceeds maximum size of 10MB`
-    //     而「一个结果都没有」。
-    //  ② 进度 = 已完成 chunk 占比，段越少「最后一跳」越大；3 分钟粒度让 6 分钟会议
-    //     有 2~3 段，进度条与取消响应都真实得多。
-    const REMOTE_CHUNK_DURATION_SECS: u32 = 180;
     // X-ASR 是本地模型、处理很快，保留大盘子减少段间开销。
     const XASR_CHUNK_DURATION_SECS: u32 = 600;
     const LOCAL_CHUNK_DURATION_SECS: u32 = 120; // 2 min for local SenseVoice
@@ -835,10 +776,8 @@ async fn run_retranscription<R: Runtime>(
 
     // Local SenseVoice is further chunked inside SherpaOnnxProvider, but keeping
     // the top-level chunks smaller gives the UI progress updates more frequently
-    // and keeps memory spikes low. Remote/X-ASR can take larger chunks.
-    let chunk_duration_secs: u32 = if is_remote {
-        REMOTE_CHUNK_DURATION_SECS
-    } else if is_xasr {
+    // and keeps memory spikes low. X-ASR can take larger chunks.
+    let chunk_duration_secs: u32 = if is_xasr {
         XASR_CHUNK_DURATION_SECS
     } else {
         LOCAL_CHUNK_DURATION_SECS
@@ -847,7 +786,7 @@ async fn run_retranscription<R: Runtime>(
 
     let mut chunks: Vec<crate::audio::vad::SpeechSegment> = Vec::new();
 
-    if is_remote || is_xasr {
+    if is_xasr {
         // Merge consecutive VAD segments into large chunks so every model gets ample
         // context. Safety: if a single VAD segment exceeds the chunk limit (e.g. 2
         // hours of continuous speech with no pause), it is split at chunk_samples
@@ -972,7 +911,7 @@ async fn run_retranscription<R: Runtime>(
         }
     }
 
-    if is_remote || is_xasr {
+    if is_xasr {
         info!(
             "Merged {} VAD segments into {} large chunks ({}s speech max/chunk)",
             total_segments,
@@ -1188,11 +1127,7 @@ async fn run_retranscription<R: Runtime>(
                 i,
                 chunks_count,
                 speech_sec,
-                if is_remote {
-                    "云端识别中"
-                } else {
-                    "本地识别中"
-                },
+                "本地识别中",
             );
             let transcribe_result = tokio::select! {
                 r = transcription_provider.transcribe(chunk.samples.clone(), language.clone()) => r,
@@ -1201,23 +1136,6 @@ async fn run_retranscription<R: Runtime>(
                         i + 1, chunks_count, chunk_start.elapsed().as_secs_f64());
                     return Err(cancelled_error());
                 }
-                // 等待期心跳（2026-09-25）：远程批量单段可达 60~110s，提交后到响应之间
-                // 此前没有任何日志（70s 真空），无法区分「卡在上传」还是「卡在上游轮询」。
-                // reqwest 的 send() 无法拆分上传/等响应两段，这里一条覆盖全程。
-                // 该分支永不返回，只负责打日志；不影响请求与取消语义。
-                _ = async {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                        if is_remote {
-                            info!(
-                                "离线识别 chunk {}/{} 已提交，等待上游响应（已等待 {:.0}s）",
-                                i + 1,
-                                chunks_count,
-                                chunk_start.elapsed().as_secs_f64()
-                            );
-                        }
-                    }
-                } => unreachable!("等待期心跳循环不会返回"),
             };
             drop(heartbeat);
 
@@ -1616,64 +1534,20 @@ fn emit_partial<R: Runtime>(
     );
 }
 
-/// Get or initialize the transcription engine (local Sherpa-ONNX or remote ASR)
+/// Get or initialize the local Sherpa-ONNX transcription engine.
 async fn get_or_init_sherpa_onnx(
     model: Option<String>,
     provider: Option<String>,
 ) -> Result<Arc<dyn crate::audio::transcription::provider::TranscriptionProvider>> {
-    use crate::audio::transcription::remote_asr_provider::RemoteAsrProvider;
-
-    // Determine if remote ASR should be used:
-    // 1) provider is explicitly "remote", or
-    // 2) model name starts with "qwen3-asr-remote" (defense in depth)
-    let is_remote = provider.as_deref() == Some("remote")
+    if provider.as_deref() == Some("remote")
         || model
             .as_deref()
-            .map(|m| m.starts_with("qwen3-asr-remote"))
-            .unwrap_or(false);
-
-    if is_remote {
-        let endpoint = crate::audio::transcription::effective_remote_endpoint();
-        // 离线重识别走独立的「离线远程模型」选择（非流式），与实时转录的流式选择分开。
-        // 前端传的是占位名 qwen3-asr-remote（真实选择已持久化到 asr_offline）；
-        // 若某路径传了真实模型 id，则直接采用（防御性支持）。
-        let model_name = model
-            .as_deref()
-            .map(|m| m.trim())
-            .filter(|m| !m.is_empty() && !m.starts_with("qwen3-asr-remote"))
-            .map(|m| m.to_string())
-            .unwrap_or_else(crate::audio::transcription::get_remote_asr_offline_model);
-        if endpoint.is_empty() {
-            // 内置默认地址兜底下实际不可达，保留作防御
-            return Err(anyhow!(
-                "Remote ASR endpoint not configured. Please set the remote ASR URL in Settings."
-            ));
-        }
-        if model_name.is_empty() {
-            return Err(anyhow!(
-                "离线语音识别未选择远程模型：请先选择非流式的远程语音识别模型（流式模型不能用于离线重识别）"
-            ));
-        }
-        // 2026-09-19 日志排查：离线重识别曾静默回退到实时流式模型（mimo-v2.5-asr-streaming），
-        // 按流式价计费且整段音频产生重复文本。此处强制校验：流式模型一律拒绝。
-        if crate::audio::transcription::is_remote_asr_streaming_model(&model_name) {
-            return Err(anyhow!(
-                "离线语音识别不能使用流式模型「{}」：请选择非流式模型",
-                model_name
-            ));
-        }
-        info!(
-            "Using remote ASR for retranscription: {} (model: {})",
-            endpoint, model_name
-        );
-        let remote_provider =
-            RemoteAsrProvider::create_with_model_detection(&endpoint, &model_name, false)
-                .await
-                .map_err(|e| {
-                    anyhow!("Failed to initialize remote ASR for retranscription: {}", e)
-                })?;
-        info!("Remote ASR health check passed");
-        return Ok(Arc::new(remote_provider));
+            .map(|m| m == "remote" || m.starts_with("qwen3-asr-remote"))
+            .unwrap_or(false)
+    {
+        return Err(anyhow!(
+            "不支持远程语音识别，请选择本地模型（SenseVoice / X-ASR）。"
+        ));
     }
 
     // Use specified local model, defaulting to "sense-voice"
@@ -1976,33 +1850,6 @@ mod tests {
             saving
         );
         assert_eq!(est.progress_pct("complete", 1.0), 100);
-    }
-
-    /// 远程模型的耗时模型必须体现「固定开销」：43.5s 语音的 MiMo 实测 7.5s，
-    /// 单靠 RTF 会估成 2.6s（心跳提前爬满、ETA 骗人）。
-    #[test]
-    fn remote_duration_model_includes_fixed_overhead() {
-        let mimo = remote_offline_model("mimo-v2.5-asr");
-        let e1 = mimo.expected_secs(43.5);
-        assert!(
-            (6.0..=9.0).contains(&e1),
-            "MiMo 43.5s 语音应估 6~9s，实际 {:.1}s",
-            e1
-        );
-        let e2 = mimo.expected_secs(194.0);
-        assert!(
-            (12.0..=18.0).contains(&e2),
-            "MiMo 194s 语音应估 12~18s，实际 {:.1}s",
-            e2
-        );
-
-        let dg = remote_offline_model("deepgram-nova-3");
-        let e3 = dg.expected_secs(174.0);
-        assert!(
-            (4.0..=9.0).contains(&e3),
-            "Deepgram 174s 应估 4~9s，实际 {:.1}s",
-            e3
-        );
     }
 
     #[test]

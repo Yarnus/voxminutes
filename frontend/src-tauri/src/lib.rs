@@ -49,11 +49,11 @@ pub mod config;
 pub mod database;
 pub mod diagnostics;
 pub mod floating_ball;
-mod llama_sidecar;
+pub mod llama_sidecar;
+pub mod migration;
 pub mod model_download;
 pub mod notifications;
 pub mod print_window;
-pub mod remote_messages;
 mod sherpa_onnx_engine;
 pub mod state;
 pub mod subtitle_overlay;
@@ -211,18 +211,10 @@ async fn start_recording<R: Runtime>(
     }
 }
 
-/// 录音中热切换流式 ASR 引擎（前端先持久化新选择，再调本命令；见 recording_commands 实现注释）。
-/// `remote_asr_model`：切到远程时前端把当前真实选择一并传来（2026-09-28 竞态修复），
-/// 后端以此为权威同步 REMOTE_ASR_MODEL 后再切 —— 不再依赖选择器的异步持久化已落盘。
+/// 录音中热切换本地流式 ASR 引擎（X-ASR；前端先持久化新选择，再调本命令）。
 #[tauri::command]
-async fn switch_asr_model<R: Runtime>(
-    app: AppHandle<R>,
-    remote_asr_model: Option<String>,
-) -> Result<(), String> {
+async fn switch_asr_model<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     log_info!("🔀 CALLED switch_asr_model");
-    if let Some(explicit) = remote_asr_model.as_deref() {
-        audio::transcription::apply_explicit_remote_asr_model(explicit);
-    }
     audio::recording_commands::switch_streaming_asr_model(app).await
 }
 
@@ -531,258 +523,6 @@ async fn set_language_preference(language: String) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-async fn set_remote_asr_endpoint(
-    endpoint: String,
-    model_name: Option<String>,
-) -> Result<(), String> {
-    let model = model_name.unwrap_or_else(|| "Qwen/Qwen3-ASR-1.7B".to_string());
-    log_info!(
-        "Setting remote ASR endpoint: {} (model: {})",
-        endpoint,
-        model
-    );
-    audio::transcription::set_remote_asr_config(&endpoint, &model);
-    Ok(())
-}
-
-/// 远程服务器连通性检查（用户中心 / 欢迎弹窗「测试连接」）。
-///
-/// 两段式，避免「测试连接 OK 但一开录就 0 字符」这类假阳性（2026-09-22 事故）：
-///  ① HTTP `GET /health`（reqwest，免鉴权）→ 服务器/域名/证书是否可达；
-///  ② 若已选流式识别模型且已填授权码 → **真实握手一次 wss**（`probe_streaming_channel`），
-///     验证流式通道本身（客户端 TLS、鉴权、路由、上游模型）。
-/// 返回 `streamingOk = null` 表示「不适用/未检测」（未选流式模型、无授权码、或服务器本身不可达），
-/// 此时前端只显示服务器在线，不误报流式不可用。
-#[tauri::command]
-async fn check_remote_asr_health_cmd(endpoint: String) -> Result<serde_json::Value, String> {
-    log_info!("Checking remote ASR health at: {}", endpoint);
-    let healthy = audio::transcription::check_remote_asr_health(&endpoint).await;
-    // 结果落日志：之前只有请求没有结果行，排查远程连通性时看不到成败（2026-09-17 踩过）
-    log_info!(
-        "Remote ASR health check result: {}",
-        if healthy { "✅ online" } else { "❌ offline" }
-    );
-
-    let mut streaming_ok: Option<bool> = None;
-    let mut streaming_error: Option<String> = None;
-    if healthy && audio::transcription::is_remote_asr_configured() {
-        let applicable = audio::transcription::is_remote_asr_streaming()
-            && !audio::transcription::get_remote_license().is_empty();
-        if applicable {
-            match audio::transcription::remote_asr_streaming_provider::probe_streaming_channel()
-                .await
-            {
-                Ok(()) => {
-                    streaming_ok = Some(true);
-                    log_info!("Streaming channel probe: ✅ ok");
-                }
-                Err(e) => {
-                    streaming_ok = Some(false);
-                    log_warn!("Streaming channel probe: ❌ {}", e);
-                    streaming_error = Some(e);
-                }
-            }
-        }
-    }
-
-    Ok(serde_json::json!({
-        "ok": healthy,
-        "streamingOk": streaming_ok,
-        "streamingError": streaming_error,
-    }))
-}
-
-/// 提前预热流式识别通道（2026-09-28）：fire-and-forget，立即返回。
-/// 预检成功有 5 分钟缓存（`probe_streaming_channel`），前端在「App 启动 / 打开录音弹窗 /
-/// 切换识别模型」三个时间点调用本命令，把 ~3.5s 的跨境握手挪到用户无感知的时间点——
-/// 点「开始录音」时命中即免等待。
-/// 触发时机（2026-09-28 修）：启动时本命令可能跑在远程配置（授权码等）恢复完成之前
-/// （实测启动后 0.9s 触发时授权码尚未就绪，固定延迟重试 3s/10s 都没赶上、空打三炮放弃，
-/// 真正的预检直到用户进设置页才发生）。改为**等待「远程配置加载完成」信号**再探测一次；
-/// 配置已加载时立即探测。幂等由 probe 的 5 分钟成功缓存保证（重复触发命中缓存不再真握）。
-#[tauri::command]
-fn warm_remote_streaming() {
-    tauri::async_runtime::spawn(async move {
-        // 配置加载是启动 setup 的同步环节，正常毫秒级完成；30s 上限只是防御
-        // （超时也照样探测一次——此时多半会报「未配置」，仅记日志不影响别的）。
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            audio::transcription::engine::wait_remote_config_loaded(),
-        )
-        .await;
-        match audio::transcription::remote_asr_streaming_provider::probe_streaming_channel().await
-        {
-            Ok(()) => log_info!("Streaming channel warm-up: ✅ ok（结果已缓存）"),
-            Err(e) => log_info!("Streaming channel warm-up: 跳过（{}）", e),
-        }
-    });
-}
-
-#[tauri::command]
-async fn get_remote_asr_config() -> Result<serde_json::Value, String> {
-    let custom = audio::transcription::get_remote_asr_endpoint();
-    let endpoint = audio::transcription::effective_remote_endpoint();
-    let model = audio::transcription::get_remote_asr_model();
-    Ok(serde_json::json!({
-        "endpoint": endpoint,
-        "customEndpoint": custom,
-        "isDefault": custom.is_empty(),
-        "model": model,
-        "configured": !endpoint.is_empty()
-    }))
-}
-
-/// 设置远程服务（server_url + license + model）；license 存 OS keychain。
-/// server_url 传空串 = 不修改已存地址（UI 只传授权码）；地址改动走 set_remote_endpoint。
-#[tauri::command]
-async fn set_remote_config(
-    server_url: String,
-    license: String,
-    model_name: Option<String>,
-) -> Result<(), String> {
-    let model = model_name.unwrap_or_else(|| "remote".to_string());
-    log_info!("Setting remote config: {} (model: {})", server_url, model);
-    audio::transcription::set_remote_config(&server_url, &license, &model);
-    Ok(())
-}
-
-/// 只更新远程服务器地址（设置页「高级」入口；空串 = 恢复内置默认 https://api.voxmin.top）。
-/// 不动授权码 / 模型选择。
-#[tauri::command]
-async fn set_remote_endpoint(endpoint: String) -> Result<(), String> {
-    let trimmed = endpoint.trim().to_string();
-    log_info!(
-        "Setting remote endpoint: {}",
-        if trimmed.is_empty() {
-            "(restore default)".to_string()
-        } else {
-            trimmed.clone()
-        }
-    );
-    audio::transcription::set_remote_endpoint(&trimmed);
-    Ok(())
-}
-
-#[tauri::command]
-async fn get_remote_config() -> Result<serde_json::Value, String> {
-    let custom = audio::transcription::get_remote_asr_endpoint();
-    let endpoint = audio::transcription::effective_remote_endpoint();
-    let model = audio::transcription::get_remote_asr_model();
-    let license = audio::transcription::get_remote_license();
-    Ok(serde_json::json!({
-        "serverUrl": endpoint,
-        "customServerUrl": custom,
-        "isDefault": custom.is_empty(),
-        "license": license,
-        "model": model,
-        "configured": !endpoint.is_empty()
-    }))
-}
-
-/// 设置各能力的远程模型（模型选择器）。asr_offline 为历史记录离线重识别专用（非流式）。
-#[tauri::command]
-async fn set_remote_model_choice(
-    asr: Option<String>,
-    asr_mode: Option<String>,
-    translate: Option<String>,
-    tts: Option<String>,
-    asr_offline: Option<String>,
-    summary: Option<String>,
-) -> Result<(), String> {
-    audio::transcription::set_remote_models(asr, asr_mode, translate, tts, asr_offline, summary)
-}
-
-/// 读回各能力的远程模型（模型选择器回显）。
-#[tauri::command]
-async fn get_remote_model_choice() -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!({
-        "asr": audio::transcription::get_remote_asr_model(),
-        "asr_offline": audio::transcription::get_remote_asr_offline_model(),
-        "translate": audio::transcription::get_remote_translate_model(),
-        // 会议总结用的模型（2026-09-23 起独立；未设置时后端回退到 translate 值）
-        "summary": audio::transcription::get_remote_summary_model(),
-        "tts": audio::transcription::get_remote_tts_model(),
-    }))
-}
-
-/// 远程服务总开关（持久化到 tauri store 的 settings.json）。
-#[tauri::command]
-async fn set_remote_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
-    audio::transcription::set_remote_enabled(enabled);
-    use tauri_plugin_store::StoreExt;
-    let store = app
-        .store("settings.json")
-        .map_err(|e| format!("打开设置存储失败: {}", e))?;
-    store.set("remote.enabled".to_string(), serde_json::json!(enabled));
-    store.save().map_err(|e| format!("保存设置失败: {}", e))?;
-    log_info!("Remote service enabled: {}", enabled);
-    Ok(())
-}
-
-#[tauri::command]
-async fn get_remote_enabled() -> Result<bool, String> {
-    Ok(audio::transcription::remote_enabled_raw())
-}
-
-/// 从网关 /v1/models 拉取当前启用的 ASR/翻译/TTS 模型名（kind → id）。
-#[tauri::command]
-async fn get_remote_models() -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(format!("{}/models", base))
-        .bearer_auth(license)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("网关返回 HTTP {}", resp.status()));
-    }
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-
-    let mut asr = String::new();
-    let mut translate = String::new();
-    let mut tts = String::new();
-    if let Some(data) = json.get("data").and_then(|d| d.as_array()) {
-        for m in data {
-            let kind = m.get("kind").and_then(|k| k.as_str()).unwrap_or("");
-            let id = m.get("id").and_then(|i| i.as_str()).unwrap_or("");
-            match kind {
-                "asr" => asr = id.to_string(),
-                "translate" => translate = id.to_string(),
-                "tts" => tts = id.to_string(),
-                _ => {}
-            }
-        }
-    }
-    Ok(serde_json::json!({ "asr": asr, "translate": translate, "tts": tts }))
-}
-
-/// 拉取网关 /v1/models 全量列表（供模型选择器下拉）。
-#[tauri::command]
-async fn list_remote_models() -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(format!("{}/models", base))
-        .bearer_auth(license)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("网关返回 HTTP {}", resp.status()));
-    }
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    Ok(json)
-}
-
 /// 一键清除所有模型后台，释放内存：
 /// - ASR（sherpa-onnx：SenseVoice / X-ASR）
 /// - 翻译（OPUS-MT 引擎）
@@ -791,282 +531,9 @@ async fn list_remote_models() -> Result<serde_json::Value, String> {
 fn clear_all_model_backends() -> Result<(), String> {
     sherpa_onnx_engine::commands::unload_all_engines();
     translation::unload_opus_engines();
+    tts::unload_tts_engines();
     llama_sidecar::kill_helper();
     log_info!("All model backends cleared");
-    Ok(())
-}
-
-/// 拉取积分余额（网关 /v1/usage）。
-#[tauri::command]
-async fn get_remote_usage() -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(format!("{}/usage", base))
-        .bearer_auth(license)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("网关返回 HTTP {}", resp.status()));
-    }
-    resp.json().await.map_err(|e| e.to_string())
-}
-
-/// 读取稳定设备标识：macOS IOPlatformUUID / Windows MachineGuid / Linux machine-id。
-fn read_device_id() -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("ioreg")
-            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-            .output()
-            .map_err(|e| format!("ioreg 失败: {e}"))?;
-        let s = String::from_utf8_lossy(&out.stdout);
-        let marker = "\"IOPlatformUUID\" = \"";
-        if let Some(idx) = s.find(marker) {
-            let rest = &s[idx + marker.len()..];
-            if let Some(end) = rest.find('"') {
-                return Ok(rest[..end].to_string());
-            }
-        }
-        return Err("未找到 IOPlatformUUID".to_string());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        // reg.exe 是控制台程序：不加 CREATE_NO_WINDOW 会在用户点「免费领取积分」
-        // 自动注册时闪出一个黑框（GUI 子系统应用运行控制台子进程的默认行为）。
-        let out = std::process::Command::new("reg")
-            .args([
-                "query",
-                r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography",
-                "/v",
-                "MachineGuid",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("reg 失败: {e}"))?;
-        let s = String::from_utf8_lossy(&out.stdout);
-        for line in s.lines() {
-            if line.contains("MachineGuid") {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if let Some(v) = parts.last() {
-                    return Ok(v.to_string());
-                }
-            }
-        }
-        return Err("未找到 MachineGuid".to_string());
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let s = std::fs::read_to_string("/etc/machine-id")
-            .map_err(|e| format!("machine-id 失败: {e}"))?;
-        return Ok(s.trim().to_string());
-    }
-}
-
-/// 读取设备标识（供前端/自动注册使用）。
-#[tauri::command]
-fn get_device_id() -> Result<String, String> {
-    read_device_id()
-}
-
-/// 设备绑定自动注册：POST /v1/register，成功则把授权码写入 keychain + 内存。
-#[tauri::command]
-async fn register_device() -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let device_id = read_device_id()?;
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{base}/register"))
-        .json(&serde_json::json!({ "device_id": device_id }))
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {e}"))?;
-    let status = resp.status();
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        let msg = json
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-            .unwrap_or("注册失败");
-        return Err(msg.to_string());
-    }
-    if let Some(key) = json.get("api_key").and_then(|k| k.as_str()) {
-        audio::transcription::set_remote_license(key);
-    }
-    Ok(json)
-}
-
-/// 兑换码充值：POST /v1/redeem。
-#[tauri::command]
-async fn redeem_code(code: String) -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{base}/redeem"))
-        .bearer_auth(license)
-        .json(&serde_json::json!({ "code": code }))
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {e}"))?;
-    let status = resp.status();
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        let msg = json
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-            .unwrap_or("兑换失败");
-        return Err(msg.to_string());
-    }
-    Ok(json)
-}
-
-/// 用户自己的积分流水：GET /v1/ledger。
-#[tauri::command]
-async fn get_remote_ledger() -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(format!("{base}/ledger"))
-        .bearer_auth(license)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("网关返回 HTTP {}", resp.status()));
-    }
-    resp.json().await.map_err(|e| e.to_string())
-}
-
-/// 用户「按任务 × 模型类型」消耗汇总：GET /v1/usage/tasks。
-///
-/// 与 by-model 的区别：by-model 按模型汇总，看不出「这次录音花了多少」；
-/// 本接口一次录音 / 一次离线识别 / 一次会议总结各占一行，行内再按
-/// 语音识别 / 翻译 / 会议总结 / 语音合成拆开（见 gateway/src/attribution.ts）。
-#[tauri::command]
-async fn get_remote_usage_tasks() -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(format!("{base}/usage/tasks"))
-        .bearer_auth(license)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("网关返回 HTTP {}", resp.status()));
-    }
-    resp.json().await.map_err(|e| e.to_string())
-}
-
-/// 用户按模型消耗汇总：GET /v1/usage/by-model。
-#[tauri::command]
-async fn get_remote_usage_by_model() -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(format!("{base}/usage/by-model"))
-        .bearer_auth(license)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("网关返回 HTTP {}", resp.status()));
-    }
-    resp.json().await.map_err(|e| e.to_string())
-}
-
-/// 模型测速（网关 /v1/speedtest，仅测延迟，不扣积分）。
-#[tauri::command]
-async fn run_speed_test(kind: String, model: Option<String>) -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{}/speedtest", base))
-        .bearer_auth(license)
-        .json(&serde_json::json!({ "kind": kind, "model": model }))
-        .timeout(std::time::Duration::from_secs(60))
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("网关返回 HTTP {}", resp.status()));
-    }
-    resp.json().await.map_err(|e| e.to_string())
-}
-
-/// 提交用户反馈（文字 + 可选截图 base64 + 联系方式 + 可选诊断日志）到网关 /v1/feedback。
-///
-/// `diag_log`（2026-09-25）：客户端「附加诊断日志」勾选后由 `collect_diag_log` 生成，
-/// 网关落成独立文件并在后台「用户反馈」页提供下载。这样软件发布后也能拿到用户侧的
-/// 运行日志（否则只能让用户自己去翻日志目录）。
-#[tauri::command]
-async fn submit_feedback(
-    text: String,
-    screenshot: Option<String>,
-    contact: Option<String>,
-    diag_log: Option<String>,
-) -> Result<(), String> {
-    // 入口日志只记长度与「有无」，不打正文/联系方式内容（隐私）
-    log::info!(
-        "📮 提交用户反馈：正文 {} 字，截图={}，联系方式={}，诊断日志={}",
-        text.chars().count(),
-        if screenshot.is_some() { "有" } else { "无" },
-        if contact.is_some() { "有" } else { "无" },
-        if diag_log.is_some() { "有" } else { "无" },
-    );
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
-    let body = serde_json::json!({
-        "text": text,
-        "screenshot": screenshot,
-        "contact": contact,
-        "diag_log": diag_log,
-        "license": license,
-    });
-    let client = reqwest::Client::new();
-    let resp = match client
-        .post(format!("{}/feedback", base))
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            log::warn!("⚠️ 用户反馈提交失败（网络错误）: {}", e);
-            return Err(format!("提交失败: {}", e));
-        }
-    };
-    let status = resp.status();
-    if !status.is_success() {
-        log::warn!("⚠️ 用户反馈提交失败：网关返回 HTTP {}", status);
-        return Err(format!("网关返回 HTTP {}", status));
-    }
-    log::info!("✅ 用户反馈已提交（网关 HTTP {}）", status);
     Ok(())
 }
 
@@ -1327,6 +794,15 @@ pub fn run() {
                 std::process::exit(1);
             }
 
+            // 在首次读取模型选择与启动后台任务前，先执行幂等的本地化升级迁移
+            {
+                let app_state = _app.state::<state::AppState>();
+                let pool = app_state.db_manager.pool();
+                tauri::async_runtime::block_on(async {
+                    migration::run_startup_migration(_app.handle(), pool).await;
+                });
+            }
+
             // 读回持久化的翻译设置（引擎/home 语言/目标语言）写入内存态，读不到保持默认值
             {
                 use crate::database::repositories::setting::SettingsRepository;
@@ -1351,21 +827,10 @@ pub fn run() {
                                 .await
                                 .ok()
                                 .flatten();
-                        //  summary.api_config 读入内存缓存：翻译引擎 custom-api 的
-                        // 合法性校验（current_engine）是同步路径，只读缓存不查库
-                        let summary_cfg =
-                            SettingsRepository::get(pool, summary::config::SUMMARY_CONFIG_KEY)
-                                .await
-                                .ok()
-                                .flatten()
-                                .and_then(|json| {
-                                    serde_json::from_str::<summary::SummaryApiConfig>(&json).ok()
-                                });
-                        summary::config::set_cached_config(summary_cfg);
                         (engine, lang, home, flow_pause)
                     });
                 if let Some(engine) = saved_engine
-                    .filter(|e| matches!(e.as_str(), "opus" | "hymt2" | "remote" | "custom-api"))
+                    .filter(|e| matches!(e.as_str(), "opus" | "hymt2"))
                 {
                     if let Ok(mut guard) = translation::TRANSLATION_ENGINE.lock() {
                         *guard = engine;
@@ -1403,58 +868,6 @@ pub fn run() {
             // 本地模型全部按需加载：不在启动时预加载翻译引擎（OPUS-MT / Hy-MT2），
             // 避免 sidecar 常驻约 1.5GB 内存。首次使用（翻译/总结/录音）时才加载，
             // 加载/卸载进度通过 model-loading 事件以 toast 提示用户。
-
-            // Restore remote ASR endpoint config from disk (survives app restarts)
-            audio::transcription::load_remote_asr_config_from_disk();
-
-            // 恢复远程服务总开关（存于 tauri-plugin-store 的 settings.json）
-            //
-            // ⚠️ 默认值策略（2026-10-01 按用户要求改为「默认开启」）：
-            //   产品负责人明确要求：**新用户开箱即用走远程**，不要让他们自己去找开关。
-            //   而 0.2.0 之前的默认是 false —— 更糟的是，那份 false 会被**写进 store**，
-            //   之后无论默认值怎么改，老用户读到的都是自己那份 false，永远看不到新默认。
-            //   所以这里做一次**一次性迁移**：用 remote.enabled.defaulted_v2 做标记，
-            //   第一次跑到这段时统一把开关置为 true（只做一次，之后用户的修改一律尊重）。
-            //   —— 旧机器上那份「false」多半是历史遗留（例如 09-30 网络故障时反复拨开关），
-            //      不代表用户的真实意愿；一次性重置比让所有人手工打开更符合预期。
-            {
-                use tauri_plugin_store::StoreExt;
-                if let Ok(store) = _app.store("settings.json") {
-                    const MIGRATION_KEY: &str = "remote.enabled.defaulted_v2";
-                    let migrated = store
-                        .get(MIGRATION_KEY)
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let enabled = if migrated {
-                        // 迁移已完成：完全按用户当前设置来（缺失时默认 true）
-                        store
-                            .get("remote.enabled")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(true)
-                    } else {
-                        // 第一次运行本版本：统一置为 true 并打标记
-                        let _ = store.set("remote.enabled", serde_json::json!(true));
-                        let _ = store.set(MIGRATION_KEY, serde_json::json!(true));
-                        let _ = store.save();
-                        log::info!(
-                            "首次运行本版本：远程服务开关已按新策略默认置为开启（一次性迁移，之后尊重用户修改）"
-                        );
-                        true
-                    };
-                    audio::transcription::set_remote_enabled(enabled);
-                    log::info!("Restored remote.enabled = {} (migrated={})", enabled, migrated);
-                }
-            }
-
-            // 远程配置（含授权码）加载完成：唤醒等待中的流式通道 warm-up，
-            // 并主动预热一次（此前只靠前端触发，启动竞态下 warm-up 会跑在配置就绪之前，
-            // 空打三炮后放弃、直到用户进设置页才真正预检——2026-09-28 日志实测）。
-            // 幂等：probe 的 5 分钟成功缓存保证重复触发不再真握手。
-            audio::transcription::mark_remote_config_loaded();
-            if audio::transcription::remote_enabled() && audio::transcription::is_remote_asr_streaming()
-            {
-                warm_remote_streaming();
-            }
 
             // 恢复字幕悬浮窗的可见状态
             {
@@ -1540,8 +953,6 @@ pub fn run() {
             audio::incremental_saver::cleanup_checkpoints,
             audio::incremental_saver::has_audio_checkpoints,
             api::api_get_recordings,
-            api::api_get_model_config,
-            api::api_save_model_config,
             api::api_delete_recording,
             api::api_get_recording,
             api::api_get_recording_metadata,
@@ -1551,8 +962,6 @@ pub fn run() {
             api::api_search_transcripts,
             api::api_get_transcript_config,
             api::api_save_transcript_config,
-            api::api_get_api_key,
-            api::api_get_transcript_api_key,
             api::api_export_recording,
             api::summary_export_markdown,
             print_window::open_summary_print_window,
@@ -1589,40 +998,15 @@ pub fn run() {
             translation::commands::get_translation_home_lang,
             translation::commands::set_translation_engine,
             translation::commands::get_translation_engine,
-            set_remote_asr_endpoint,
-            check_remote_asr_health_cmd,
-            warm_remote_streaming,
-            get_remote_asr_config,
-            set_remote_config,
-            set_remote_endpoint,
-            get_remote_config,
-            set_remote_model_choice,
-            get_remote_model_choice,
-            set_remote_enabled,
-            get_remote_enabled,
-            get_remote_models,
-            list_remote_models,
             clear_all_model_backends,
-            get_remote_usage,
-            get_device_id,
-            register_device,
-            redeem_code,
-            get_remote_ledger,
-            get_remote_usage_by_model,
-            get_remote_usage_tasks,
-            submit_feedback,
             collect_diag_log,
             get_log_dir,
             collect_manual_logs,
             diagnostics::open_log_folder,
             diagnostics::get_build_info,
+            tts::tts_list_models,
             tts::tts_synthesize,
             tts::save_tts_audio,
-            remote_messages::fetch_remote_messages,
-            remote_messages::fetch_notice_documents,
-            remote_messages::fetch_welcome,
-            remote_messages::fetch_important_notice,
-            run_speed_test,
             notifications::commands::get_notification_settings,
             notifications::commands::set_notification_settings,
             notifications::commands::request_notification_permission,
@@ -1669,12 +1053,7 @@ pub fn run() {
             audio::audio_test::replay_audio_test,
             get_audio_processing_flags,
             set_audio_processing_flags,
-            summary::config::summary_get_config,
-            summary::config::summary_save_config,
-            summary::client::summary_test_connection,
-            summary::client::summary_list_models,
-            summary::client::summary_generate,
-            summary::client::summary_cancel,
+            summary::local::summary_cancel,
             summary::local::summary_local_generate,
             summary::storage::summary_save,
             summary::storage::summary_load,

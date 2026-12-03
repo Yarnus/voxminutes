@@ -180,9 +180,8 @@ pub fn resolved_models_dir() -> PathBuf {
     get_models_dir()
 }
 
-/// Find the SenseVoice model subdirectory (auto-detect actual name, only SenseVoice-type dirs).
-fn find_sense_voice_dir() -> Option<PathBuf> {
-    let base = get_models_dir();
+/// Find the SenseVoice model subdirectory under `base` (auto-detect actual name, only SenseVoice-type dirs).
+pub(crate) fn find_sense_voice_dir_in(base: &Path) -> Option<PathBuf> {
     // Prefer known directory names
     for name in &[
         "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
@@ -194,7 +193,7 @@ fn find_sense_voice_dir() -> Option<PathBuf> {
         }
     }
     // Fallback: scan for any SenseVoice-compatible directory
-    if let Ok(entries) = std::fs::read_dir(&base) {
+    if let Ok(entries) = std::fs::read_dir(base) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() && SherpaOnnxEngine::validate_model_dir(&path) {
@@ -205,15 +204,19 @@ fn find_sense_voice_dir() -> Option<PathBuf> {
     None
 }
 
-/// Find the new X-ASR model directory (sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-*).
-fn find_x_asr_model_dir() -> Option<PathBuf> {
-    let base = get_models_dir();
+/// Find the SenseVoice model subdirectory (auto-detect actual name, only SenseVoice-type dirs).
+fn find_sense_voice_dir() -> Option<PathBuf> {
+    find_sense_voice_dir_in(&get_models_dir())
+}
+
+/// Find the X-ASR model directory under `base` (sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-*).
+pub(crate) fn find_x_asr_model_dir_in(base: &Path) -> Option<PathBuf> {
     // Prefer the punct version
     for prefix in &[
         "sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct",
         "sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en",
     ] {
-        if let Ok(entries) = std::fs::read_dir(&base) {
+        if let Ok(entries) = std::fs::read_dir(base) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
@@ -227,6 +230,11 @@ fn find_x_asr_model_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Find the new X-ASR model directory (sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-*).
+fn find_x_asr_model_dir() -> Option<PathBuf> {
+    find_x_asr_model_dir_in(&get_models_dir())
 }
 
 /// Validate that the new X-ASR model directory has all required files.
@@ -267,52 +275,6 @@ pub async fn sherpa_onnx_get_models() -> Result<Vec<serde_json::Value>, String> 
         }));
     }
 
-    // Remote Qwen3-ASR model (requires remote gateway)
-    // is_remote_asr_configured() 基于 effective 地址（内置默认 https://api.voxmin.top 兜底），
-    // 实际恒为 true —— 远程模型恒显示 Available，可用性由远程总开关另行控制。
-    let remote_status = if crate::audio::transcription::is_remote_asr_configured() {
-        "Available"
-    } else {
-        "NotConfigured"
-    };
-    models.push(serde_json::json!({
-        "name": "qwen3-asr-remote",
-        "status": remote_status,
-        "size_mb": 0,
-        "languages": [
-            "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id",
-            "it", "ko", "ru", "th", "vi", "ja", "tr", "hi", "ms",
-            "nl", "sv", "da", "fi", "pl", "cs", "fil", "fa", "el",
-            "hu", "mk", "ro"
-        ],
-        "architecture": "Qwen3-ASR 1.7B (Remote vLLM)",
-        "description": "远程局域网 ASR，29种语言+方言，高精度大模型",
-        "has_punctuation": true,
-        "has_timestamps": true,
-        "has_hotwords": true,
-        "is_remote": true,
-        "hidden": true
-    }));
-
-    // Remote Qwen3-ASR streaming model (SSE token streaming)
-    models.push(serde_json::json!({
-        "name": "qwen3-asr-remote-streaming",
-        "status": remote_status,
-        "size_mb": 0,
-        "languages": [
-            "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id",
-            "it", "ko", "ru", "th", "vi", "ja", "tr", "hi", "ms",
-            "nl", "sv", "da", "fi", "pl", "cs", "fil", "fa", "el",
-            "hu", "mk", "ro"
-        ],
-        "architecture": "Qwen3-ASR 1.7B (Remote vLLM Streaming)",
-        "description": "远程局域网 ASR 流式版，逐字输出，首字延迟更低",
-        "has_punctuation": true,
-        "has_timestamps": true,
-        "has_hotwords": true,
-        "is_remote": true
-    }));
-
     // X-ASR model (Zipformer2 streaming, now Rust-native via OnlineRecognizer)
     let x_asr_dir = find_x_asr_model_dir();
     let x_asr_status = match &x_asr_dir {
@@ -343,14 +305,6 @@ pub async fn sherpa_onnx_get_models() -> Result<Vec<serde_json::Value>, String> 
 
 #[command]
 pub async fn sherpa_onnx_load_model(model_name: String) -> Result<(), String> {
-    // Remote model: no local loading needed
-    if model_name == "qwen3-asr-remote" || model_name.starts_with("qwen3-asr-remote") {
-        log::info!(
-            "Remote ASR model selected, no local loading required: {}",
-            model_name
-        );
-        return Ok(());
-    }
 
     // X-ASR model: load via Rust-native OnlineRecognizer
     if model_name.starts_with("x-asr-") {

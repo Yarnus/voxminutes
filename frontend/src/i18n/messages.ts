@@ -6,7 +6,6 @@ import { SETTINGS_MESSAGES, type SettingsMessages } from './areas/settings'
 import { TRANSLATE_MESSAGES, type TranslateMessages } from './areas/translate'
 import { SUMMARY_MESSAGES, type SummaryMessages } from './areas/summary'
 import { ONBOARDING_MESSAGES, type OnboardingMessages } from './areas/onboarding'
-import { ACCOUNT_MESSAGES, type AccountMessages } from './areas/account'
 import { TTS_MESSAGES, type TtsMessages } from './areas/tts'
 
 export type { Language } from './languages'
@@ -19,7 +18,6 @@ export type Messages = CoreMessages &
   TranslateMessages &
   SummaryMessages &
   OnboardingMessages &
-  AccountMessages &
   TtsMessages
 
 export const MESSAGES: Record<Language, Messages> = {
@@ -31,7 +29,6 @@ export const MESSAGES: Record<Language, Messages> = {
     ...TRANSLATE_MESSAGES.en,
     ...SUMMARY_MESSAGES.en,
     ...ONBOARDING_MESSAGES.en,
-    ...ACCOUNT_MESSAGES.en,
     ...TTS_MESSAGES.en,
   },
   zh: {
@@ -42,7 +39,6 @@ export const MESSAGES: Record<Language, Messages> = {
     ...TRANSLATE_MESSAGES.zh,
     ...SUMMARY_MESSAGES.zh,
     ...ONBOARDING_MESSAGES.zh,
-    ...ACCOUNT_MESSAGES.zh,
     ...TTS_MESSAGES.zh,
   },
   ko: {
@@ -53,7 +49,6 @@ export const MESSAGES: Record<Language, Messages> = {
     ...TRANSLATE_MESSAGES.ko,
     ...SUMMARY_MESSAGES.ko,
     ...ONBOARDING_MESSAGES.ko,
-    ...ACCOUNT_MESSAGES.ko,
     ...TTS_MESSAGES.ko,
   },
   ja: {
@@ -64,7 +59,6 @@ export const MESSAGES: Record<Language, Messages> = {
     ...TRANSLATE_MESSAGES.ja,
     ...SUMMARY_MESSAGES.ja,
     ...ONBOARDING_MESSAGES.ja,
-    ...ACCOUNT_MESSAGES.ja,
     ...TTS_MESSAGES.ja,
   },
 }

@@ -537,18 +537,11 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         match crate::api::api::api_get_transcript_config(app.clone(), app.clone().state(), None)
             .await
         {
-            // X-ASR 与「远程流式 ASR」都需要持续音频流 → 绕过 VAD 分段
-            Ok(Some(config)) => {
-                config.model.starts_with("x-asr-")
-                    || ((config.model == "qwen3-asr-remote"
-                        || config.model.starts_with("qwen3-asr-remote")
-                        || config.provider == "remote-qwen3-asr")
-                        && crate::audio::transcription::engine::is_remote_asr_streaming())
-            }
+            Ok(Some(config)) => config.model.starts_with("x-asr-"),
             _ => false,
         };
     if bypass_vad {
-        info!("🎙️ 流式模式（X-ASR 或远程流式）：VAD 将被绕过，持续喂音频");
+        info!("🎙️ X-ASR streaming mode: VAD will be bypassed");
     }
 
     let transcription_receiver = manager
@@ -675,13 +668,10 @@ pub async fn switch_streaming_asr_model<R: Runtime>(app: AppHandle<R>) -> Result
         .await
         .map_err(|e| format!("读取转写配置失败: {}", e))?
         .ok_or_else(|| "未找到转写配置".to_string())?;
-    let is_xasr = config.model.starts_with("x-asr-");
-    let is_remote =
-        config.model.starts_with("qwen3-asr-remote") || config.provider == "remote-qwen3-asr";
-    let is_streaming = is_xasr || (is_remote && transcription::engine::is_remote_asr_streaming());
+    let is_streaming = config.model.starts_with("x-asr-");
     if !is_streaming {
         return Err(
-            "录音中仅支持切换流式模型（X-ASR / 远程流式）；该模型将在下次录音生效".to_string(),
+            "录音中仅支持切换本地流式模型（X-ASR）；该模型将在下次录音生效".to_string(),
         );
     }
 
@@ -693,7 +683,7 @@ pub async fn switch_streaming_asr_model<R: Runtime>(app: AppHandle<R>) -> Result
         .await
         .map_err(|e| format!("新引擎初始化失败: {}", e))?;
     let engine_name = engine.provider_name().to_string();
-    if engine_name != "x-asr" && engine_name != "Remote ASR Streaming" {
+    if engine_name != "x-asr" {
         return Err(format!("引擎 {} 不支持录音中切换", engine_name));
     }
 
@@ -852,18 +842,11 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         match crate::api::api::api_get_transcript_config(app.clone(), app.clone().state(), None)
             .await
         {
-            // X-ASR 与「远程流式 ASR」都需要持续音频流 → 绕过 VAD 分段
-            Ok(Some(config)) => {
-                config.model.starts_with("x-asr-")
-                    || ((config.model == "qwen3-asr-remote"
-                        || config.model.starts_with("qwen3-asr-remote")
-                        || config.provider == "remote-qwen3-asr")
-                        && crate::audio::transcription::engine::is_remote_asr_streaming())
-            }
+            Ok(Some(config)) => config.model.starts_with("x-asr-"),
             _ => false,
         };
     if bypass_vad {
-        info!("🎙️ 流式模式（X-ASR 或远程流式）：VAD 将被绕过，持续喂音频");
+        info!("🎙️ X-ASR streaming mode: VAD will be bypassed");
     }
 
     let transcription_receiver = manager
@@ -1148,79 +1131,6 @@ pub async fn stop_recording<R: Runtime>(
             info!("✅ 翻译队列已排空，最终译文随段落持久化");
         } else {
             warn!("⏱️ 翻译队列排空等待超时（20s），尾部段落的译文可能缺失");
-        }
-
-        // Step 2.7: 补译缺失的定稿译文（2026-09-27，B2；2026-09-28 改为多轮收敛）。
-        // drain 只保证「队列里的」任务跑完；**失败的**定稿翻译（如网关 429、清洗后为空）
-        // 不在队列里也没人管——2026-09-26 晚一次 20 分钟录音因此永久丢失 27 段译文。
-        // 这里把「本应翻译但 FINAL_TRANSLATIONS 里没有」的段落重新入队，循环补译：
-        // 每轮 drain 后重新清点，收敛（无缺失或无进展）或达到轮数上限（3 轮）才停。
-        // 只在远程引擎下做：429/撞并发是网关特有的失败形态；本地/自定义引擎的失败
-        // 语义不同（本地失败重发多半再失败），不动它们的行为。
-        // 上限后仍缺的段落打 WARN 列出 seq —— 停止流程不能无限等。
-        if crate::translation::current_engine() == "remote" {
-            const MAX_RETRANSLATE_ROUNDS: usize = 3;
-            let segment_pairs: Vec<(u64, String)> = manager_for_cleanup
-                .as_ref()
-                .map(|m| {
-                    m.get_transcript_segments()
-                        .into_iter()
-                        .map(|s| (s.sequence_id, s.text))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut prev_missing_count = usize::MAX;
-            for round in 1..=MAX_RETRANSLATE_ROUNDS {
-                let missing = crate::translation::missing_final_translations(&segment_pairs);
-                if missing.is_empty() {
-                    if round > 1 {
-                        info!("✅ 补译完成，全部段落已有定稿译文");
-                    }
-                    break;
-                }
-                // 无进展收敛：上一轮补译后缺失数没减少（全是重试后仍失败/仍空的段落），
-                // 再补同样的轮次也不会有变化，提前停。
-                if missing.len() >= prev_missing_count {
-                    let seqs: Vec<u64> = missing.iter().map(|(s, _)| *s).collect();
-                    warn!(
-                        "⚠️ 补译第 {} 轮后无进展，仍缺定稿译文的段落 seq={:?}（这些段落的历史记录将没有译文）",
-                        round - 1,
-                        seqs
-                    );
-                    break;
-                }
-                info!(
-                    "🔄 停止录音：{} 个段落缺失定稿译文，重新入队补译（第 {}/{} 轮）",
-                    missing.len(),
-                    round,
-                    MAX_RETRANSLATE_ROUNDS
-                );
-                for (seq, text) in &missing {
-                    crate::translation::queue_translation(&app, text, *seq);
-                }
-                if !crate::translation::drain_pending_translations(
-                    std::time::Duration::from_secs(20),
-                )
-                .await
-                {
-                    warn!("⏱️ 补译第 {} 轮排空等待超时（20s）", round);
-                }
-                prev_missing_count = missing.len();
-                if round == MAX_RETRANSLATE_ROUNDS {
-                    let still_missing =
-                        crate::translation::missing_final_translations(&segment_pairs);
-                    if !still_missing.is_empty() {
-                        let seqs: Vec<u64> = still_missing.iter().map(|(s, _)| *s).collect();
-                        warn!(
-                            "⚠️ 补译已达轮数上限（{} 轮），仍缺定稿译文的段落 seq={:?}（这些段落的历史记录将没有译文）",
-                            MAX_RETRANSLATE_ROUNDS,
-                            seqs
-                        );
-                    } else {
-                        info!("✅ 补译完成，全部段落已有定稿译文");
-                    }
-                }
-            }
         }
     }
 

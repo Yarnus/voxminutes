@@ -27,7 +27,7 @@ import {
   DialogTitle,
   DialogDescription,
 } from '@/components/ui/dialog'
-import { AsrModelPicker, useAsrModelOptions, normalizeAsrModelName } from '@/components/models/AsrModelPicker'
+import { AsrModelPicker, useAsrModelOptions } from '@/components/models/AsrModelPicker'
 import { useMessages } from '@/i18n/useMessages'
 import { useHistoryFormat } from '@/components/history/format'
 import { useRetranscriptionStore } from '@/stores/retranscriptionStore'
@@ -144,14 +144,13 @@ export default function HistoryPage() {
     }
   }, [selectedId, loadDetails])
 
-  // 详情加载后：再次识别模型默认跟随该录音的 ASR 引擎或当前配置（校验仍可选）。
+  // 详情加载后：再次识别模型默认跟随该录音的本地 ASR 引擎或当前配置（校验仍可选）。
   // 用户手动选过模型后不再自动覆盖（避免重识别完成后回跳）。
   useEffect(() => {
     if (!details) return
     if (retransUserPickedRef.current) return
     const preferred = [details.asr_engine, useAppStore.getState().selectedModel]
-      .map((n) => normalizeAsrModelName(n))
-      .find((n) => n && asrOptions.isValid(n))
+      .find((n): n is string => !!n && asrOptions.isValid(n))
     setRetransModel(preferred || asrOptions.defaultChoice())
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [details])
@@ -204,27 +203,14 @@ export default function HistoryPage() {
       return
     }
     // 弹窗「确认」会把刚选好的模型直接传进来（setState 是异步的，不能依赖 retransModel 已更新）
-    const modelChoice = chosenModel ?? retransModel
-    if (!modelChoice) {
+    const model = chosenModel ?? retransModel
+    if (!model || !asrOptions.isValid(model)) {
       toast.error(t.histRetranscribeNoModel)
       return
     }
-    const normalized = normalizeAsrModelName(modelChoice)
-    const isRemote = normalized === 'remote'
-    // ⚠️ 远程必须传**真实模型 id**（2026-09-22 修复 item「选了豆包却显示 deep 模型」）：
-    // 旧实现恒发占位名 qwen3-asr-remote，真实模型由后端读「全局离线选择」决定。
-    // 而选择器的持久化是**异步**的（persist() 不 await）——用户刚换模型就点识别时，
-    // 后端可能仍读到上一个模型，于是「选了豆包、实际跑 deepgram」。
-    // 现在直接把当前选择器的真实 id 传下去，后端优先采用（retranscription.rs 已支持）。
-    const remoteModelId = asrOptions.remoteAsr.value
-    const model = isRemote ? remoteModelId : normalized
-    if (isRemote && !model) {
-      toast.error(t.histRetranscribeNoModel)
-      return
-    }
-    const provider = isRemote ? 'remote' : normalized.startsWith('x-asr-') ? 'x-asr' : 'sherpaonnx'
+    const provider = model.startsWith('x-asr-') ? 'x-asr' : 'sherpaonnx'
 
-    startRetrans(details.id, model, asrOptions.label(modelChoice))
+    startRetrans(details.id, model, asrOptions.label(model))
     setDetailTab('offline')
     try {
       await startRetranscription(details.id, details.folder_path, model, provider, retransLanguage)
@@ -347,15 +333,9 @@ export default function HistoryPage() {
                 {t.comDelete}
               </Button>
             </div>
-            {/* 实时进度消息：远程批量识别期间后端每 400ms 心跳一次（带「已等待 Ns」），
-                百分比与秒数都在动——避免用户在云端等待时误以为程序卡死 */}
-            {retranscribing && (
+            {retranscribing && rMessage && (
               <p className="text-[11px] text-muted-foreground/80 text-right">
-                {rMessage ? (
-                  <span className="tabular-nums">{rMessage}</span>
-                ) : retransModel === 'remote' ? (
-                  t.histRetranscribeRemoteSlow
-                ) : null}
+                <span className="tabular-nums">{rMessage}</span>
               </p>
             )}
             {/* 正在识别的是**另一条**录音：给出全局提示（切页面也能看到），
@@ -448,11 +428,10 @@ export default function HistoryPage() {
               onClick={() => {
                 // 手动确认后标记，详情刷新（重识别完成等）不再覆盖该选择
                 retransUserPickedRef.current = true
-                const chosen = normalizeAsrModelName(retransDraft)
-                setRetransModel(chosen)
+                setRetransModel(retransDraft)
                 setRetransPickerOpen(false)
                 // 确认即开始离线识别
-                handleRetranscribe(chosen)
+                handleRetranscribe(retransDraft)
               }}
             >
               {t.comConfirm}

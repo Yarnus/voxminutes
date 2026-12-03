@@ -38,7 +38,6 @@ const STEPS = [
   { click: 'a[href*="translate/models"]', expect: '/translate/models' },
   { url: '/tts' },
   { url: '/settings' },
-  { url: '/account' },
 ]
 
 const MOCK = `
@@ -53,12 +52,11 @@ window.__TAURI_INTERNALS__ = {
       case 'plugin:event|unlisten': return Promise.resolve(null);
       case 'plugin:app|version': return Promise.resolve('0.1.0');
       case 'plugin:window|is_maximized': return Promise.resolve(false);
-      case 'get_remote_enabled': return Promise.resolve(true);
-      case 'get_translation_engine': return Promise.resolve('hymt2');
+      case 'get_translation_engine': return Promise.resolve('opus');
       case 'get_downloadable_models': return Promise.resolve([]);
       case 'sherpa_onnx_get_models': return Promise.resolve([]);
-      case 'summary_get_config': return Promise.resolve(null);
-      case 'list_remote_models': return Promise.resolve({ models: [], updatedAt: 'smoke' });
+      case 'summary_local_models': return Promise.resolve([]);
+      case 'tts_list_models': return Promise.resolve([]);
       case 'api_get_recordings': return Promise.resolve([]);
       case 'api_get_recording_segments': return Promise.resolve({ segments: [], total: 0, hasMore: false });
       case 'api_get_recording': return Promise.resolve({ id: 'smoke', title: 'smoke', segments: [], created_at: '2026-01-01T00:00:00Z', duration_ms: 0, folder_path: null, source: 'local', status: 'completed' });

@@ -240,18 +240,19 @@ export interface RetranscriptionPartial {
   end_ms: number
 }
 
-// ── 远程 ASR（预留接口，MVP 不实现） ──────────────────────────────────────────
+export interface LocalTtsVoiceInfo {
+  id: string
+  label: string
+  gender?: 'female' | 'male' | null
+}
 
-export interface RemoteAsrConfig {
-  /** 生效地址（用户未自定义时回落内置默认 https://api.voxmin.top） */
-  serverUrl: string
-  /** 用户自定义地址（空串 = 未自定义 = 用默认） */
-  customServerUrl: string
-  /** 当前是否在用内置默认地址 */
-  isDefault: boolean
-  license: string
-  model: string
-  configured: boolean
+export interface LocalTtsModelInfo {
+  id: string
+  displayName: string
+  family: string
+  languages: string[]
+  voices: LocalTtsVoiceInfo[]
+  installed: boolean
 }
 
 // ── 翻译 ──────────────────────────────────────────────────────────────────────
@@ -265,8 +266,8 @@ export type TranslationDirection = 'auto' | 'zh-en' | 'en-zh'
  */
 export type TranslateTargetLang = string
 
-/** 翻译引擎：opus = OPUS-MT（快速），hymt2 = Hy-MT2（高质量），remote = 远程网关，custom-api = 自定义 LLM API（与会议总结共享 summary.api_config） */
-export type TranslationEngine = 'opus' | 'hymt2' | 'remote' | 'custom-api'
+/** 翻译引擎：opus = OPUS-MT（快速），hymt2 = Hy-MT2（高质量） */
+export type TranslationEngine = 'opus' | 'hymt2'
 
 /** translate-update 事件 payload */
 export interface TranslateUpdate {
@@ -308,14 +309,6 @@ export interface AudioLevelUpdate {
 }
 
 // ── 会议总结 ──────────────────────────────────────────────────────────────────
-
-/** summary_get_config / summary_save_config 使用的 API 配置 */
-export interface SummaryApiConfig {
-  protocol: string
-  endpoint: string
-  apiKey: string
-  model: string
-}
 
 /** summary-stream 事件 payload（每个请求必有一个 done/error 终止事件） */
 export interface SummaryStreamEvent {

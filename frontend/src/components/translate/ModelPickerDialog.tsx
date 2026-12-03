@@ -18,11 +18,7 @@ interface ModelPickerDialogProps {
   onChange: (next: Partial<TranslateModelValue>) => void
 }
 
-/**
- * 翻译主页的模型选择弹窗：卡片式展示所有可用翻译模型（本地 / 远程 / 自定义 API）。
- * 点卡片即切换引擎并关闭弹窗（远程卡片同时记下所选模型 id）。
- * 底部「更多设置」跳转 /translate/models 子页面。
- */
+/** 翻译主页的本地模型选择弹窗。 */
 export function ModelPickerDialog({ open, onOpenChange, value, onChange }: ModelPickerDialogProps) {
   const t = useMessages()
   return (
@@ -36,7 +32,6 @@ export function ModelPickerDialog({ open, onOpenChange, value, onChange }: Model
           value={value}
           onChange={(next) => {
             onChange(next)
-            // 点卡片即切换并关闭弹窗；仅改远程模型时保持打开
             if (next.engine) onOpenChange(false)
           }}
         />

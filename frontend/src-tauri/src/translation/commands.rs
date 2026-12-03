@@ -34,7 +34,7 @@ pub async fn translate_text(
     }
 
     let engine = current_engine();
-    if engine == "hymt2" || engine == "remote" || engine == "custom-api" {
+    if engine == "hymt2" {
         let explicit = llm::parse_direction(&direction);
         // 源语言：显式方向优先，否则按文本特征检测
         let src = explicit
@@ -64,75 +64,9 @@ pub async fn translate_text(
         }
         let resolved = format!("{}-{}", src, tgt);
 
-        if engine == "remote" {
-            // 远程引擎：走网关 chat completions（SSE 流式）
-            use tauri::Emitter;
-            match request_id.clone() {
-                Some(rid) => {
-                    let app2 = app.clone();
-                    let mut cb = move |delta: &str| {
-                        let _ = app2.emit(
-                            "translate-text-stream",
-                            serde_json::json!({ "request_id": rid, "delta": delta }),
-                        );
-                    };
-                    return super::remote::translate_remote(
-                        &text,
-                        &resolved,
-                        false,
-                        None,
-                        Some(&mut cb),
-                        // 翻译页是单发动作：失败直接报错给用户手动重试，不自动重试
-                        0,
-                    )
-                    .await
-                    .map(|r| r.text);
-                }
-                None => {
-                    return super::remote::translate_remote(&text, &resolved, false, None, None, 0)
-                        .await
-                        .map(|r| r.text);
-                }
-            }
-        }
-
-        if engine == "custom-api" {
-            // 自定义 API 引擎：走用户配置的 OpenAI 兼容 / Anthropic 端点（SSE 流式）
-            let config = crate::summary::config::custom_api_config().ok_or_else(|| {
-                "自定义 API 未配置，请先在会议总结的 API 设置中填写端点地址。".to_string()
-            })?;
-            use tauri::Emitter;
-            match request_id.clone() {
-                Some(rid) => {
-                    let app2 = app.clone();
-                    let mut cb = move |delta: &str| {
-                        let _ = app2.emit(
-                            "translate-text-stream",
-                            serde_json::json!({ "request_id": rid, "delta": delta }),
-                        );
-                    };
-                    return super::custom_api::translate_custom_api(
-                        &config,
-                        &text,
-                        &resolved,
-                        false,
-                        None,
-                        Some(&mut cb),
-                    )
-                    .await;
-                }
-                None => {
-                    return super::custom_api::translate_custom_api(
-                        &config, &text, &resolved, false, None, None,
-                    )
-                    .await;
-                }
-            }
-        }
-
         // Hy-MT2 LLM 引擎：校验模型已安装，走 llama-helper sidecar
         if !crate::model_download::hy_mt2_installed() {
-            return Err("Hy-MT2 翻译模型未安装，请先到设置页下载。".to_string());
+            return Err("Hy-MT2 翻译模型未安装，请先到设置页下载或导入。".to_string());
         }
         return tokio::task::spawn_blocking(move || {
             use tauri::Emitter;
@@ -159,10 +93,33 @@ pub async fn translate_text(
         .map_err(|e| format!("翻译任务失败: {}", e))?;
     }
 
-    // OPUS-MT 引擎：仅 zh ⇄ en，忽略 target 参数
+    // OPUS-MT 引擎：仅 zh ⇄ en
+    if let Some(ref t) = target {
+        if !matches!(t.as_str(), "auto" | "zh" | "en") {
+            return Err(format!("OPUS-MT 仅支持中英互译，不支持目标语言: {}", t));
+        }
+    }
     let resolved: &'static str = match direction.as_str() {
         "auto" => {
-            if super::is_chinese_dominant(&text) {
+            if let Some(ref tgt) = target {
+                if tgt == "en" {
+                    if super::is_chinese_dominant(&text) {
+                        "zh-en"
+                    } else {
+                        return Ok(text);
+                    }
+                } else if tgt == "zh" {
+                    if !super::is_chinese_dominant(&text) {
+                        "en-zh"
+                    } else {
+                        return Ok(text);
+                    }
+                } else if super::is_chinese_dominant(&text) {
+                    "zh-en"
+                } else {
+                    "en-zh"
+                }
+            } else if super::is_chinese_dominant(&text) {
                 "zh-en"
             } else {
                 "en-zh"
@@ -174,7 +131,7 @@ pub async fn translate_text(
     };
 
     if !is_model_installed(resolved) {
-        return Err("翻译模型未安装，请先到设置页下载 OPUS-MT 翻译模型。".to_string());
+        return Err("翻译模型未安装，请先到设置页下载或导入 OPUS-MT 翻译模型。".to_string());
     }
 
     tokio::task::spawn_blocking(move || {
@@ -190,19 +147,8 @@ pub async fn set_translation_engine(
     state: tauri::State<'_, AppState>,
     engine: String,
 ) -> Result<(), String> {
-    if !matches!(engine.as_str(), "opus" | "hymt2" | "remote" | "custom-api") {
+    if !matches!(engine.as_str(), "opus" | "hymt2") {
         return Err(format!("不支持的翻译引擎: {}", engine));
-    }
-    // 选择远程引擎要求远程服务总开关已开启（否则翻译会静默失败）
-    if engine == "remote" && !crate::audio::transcription::remote_enabled() {
-        return Err("远程服务总开关未开启，请先在用户中心启用远程服务。".to_string());
-    }
-    // 选择自定义 API 引擎要求 summary.api_config 已配置可用端点（与 current_engine
-    // 的回落规则一致，提前给出明确错误而不是静默回落 opus）
-    if engine == "custom-api" && crate::summary::config::custom_api_config().is_none() {
-        return Err(
-            "自定义 API 未配置，请先在会议总结的 API 设置中填写端点地址并保存。".to_string(),
-        );
     }
     log::info!("Translation engine: {}", engine);
     {

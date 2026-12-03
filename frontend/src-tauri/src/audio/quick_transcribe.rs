@@ -1,6 +1,6 @@
 // Quick audio transcription for live-translate feature
 // Short audio files (<20s) are decoded and transcribed directly without VAD.
-// Supports both local Sherpa-ONNX and remote ASR models.
+// Supports local Sherpa-ONNX (SenseVoice / X-ASR) models.
 
 use anyhow::{anyhow, Result};
 use log::{info, warn};
@@ -12,7 +12,6 @@ use tauri::{command, AppHandle, Manager, Runtime};
 
 use crate::audio::decoder::decode_audio_file;
 use crate::audio::transcription::provider::TranscriptionProvider;
-use crate::audio::transcription::remote_asr_provider::RemoteAsrProvider;
 use crate::audio::transcription::x_asr_provider::XAsrProvider;
 
 /// Transcribe a short audio file directly (no VAD, optimized for <20s clips).
@@ -110,10 +109,9 @@ pub async fn quick_transcribe<R: Runtime>(
     }
 }
 
-/// Get or initialize the appropriate transcription provider (local or remote).
+/// Get or initialize the appropriate local transcription provider.
 async fn get_or_init_provider(model_name: &str) -> Result<Arc<dyn TranscriptionProvider>> {
     let is_xasr = model_name.starts_with("x-asr-");
-    let is_remote = model_name == "qwen3-asr-remote" || model_name.starts_with("qwen3-asr-remote");
 
     if is_xasr {
         info!("Using X-ASR for quick transcribe: {}", model_name);
@@ -128,48 +126,9 @@ async fn get_or_init_provider(model_name: &str) -> Result<Arc<dyn TranscriptionP
             model_name.to_string(),
             engine,
         )))
-    } else if is_remote {
-        get_or_init_remote_asr().await
     } else {
         get_or_init_sherpa_onnx(model_name).await
     }
-}
-
-/// Get or initialize the remote ASR transcription provider.
-async fn get_or_init_remote_asr() -> Result<Arc<dyn TranscriptionProvider>> {
-    let endpoint = crate::audio::transcription::effective_remote_endpoint();
-    // 导入音频属于离线转写：用独立的「离线远程模型」选择（非流式）
-    let model_name = crate::audio::transcription::get_remote_asr_offline_model();
-
-    if endpoint.is_empty() {
-        // 内置默认地址兜底下实际不可达，保留作防御
-        return Err(anyhow!(
-            "Remote ASR endpoint not configured. Please set the remote ASR URL in Settings."
-        ));
-    }
-    if model_name.is_empty() {
-        return Err(anyhow!(
-            "离线转写未选择远程模型：请先选择非流式的远程语音识别模型（流式模型不能用于离线转写）"
-        ));
-    }
-    if crate::audio::transcription::is_remote_asr_streaming_model(&model_name) {
-        return Err(anyhow!(
-            "离线转写不能使用流式模型「{}」：请选择非流式模型",
-            model_name
-        ));
-    }
-
-    info!(
-        "Using remote ASR for quick transcribe: {} (model: {})",
-        endpoint, model_name
-    );
-
-    let provider = RemoteAsrProvider::create_with_model_detection(&endpoint, &model_name, false)
-        .await
-        .map_err(|e| anyhow!("Failed to initialize remote ASR: {}", e))?;
-
-    info!("Remote ASR health check passed");
-    Ok(Arc::new(provider))
 }
 
 /// Get or initialize the Sherpa-ONNX transcription engine.
@@ -243,12 +202,9 @@ pub async fn benchmark_asr<R: Runtime>(
         audio_duration_seconds, decoded.sample_rate, decoded.channels
     );
 
-    // Resolve the same provider that will be used for retranscription.
-    let model_name = if provider.as_deref() == Some("remote") {
-        "qwen3-asr-remote".to_string()
-    } else {
-        model.unwrap_or_else(|| "sense-voice".to_string())
-    };
+    // Resolve the same local provider that will be used for retranscription.
+    let _ = provider;
+    let model_name = model.unwrap_or_else(|| "sense-voice".to_string());
 
     let transcription_provider = get_or_init_provider(&model_name)
         .await

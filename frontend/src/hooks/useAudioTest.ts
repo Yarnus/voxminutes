@@ -44,7 +44,6 @@ export function useAudioTest(
   micDeviceName?: string | null,
   systemDeviceName?: string | null,
   runId = 0,
-  remoteAsrModel?: string | null,
 ) {
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -61,8 +60,6 @@ export function useAudioTest(
   // 模型/设备切换不会触发 effect 重跑（不自动重启测试）。
   const modelNameRef = useRef(modelName)
   modelNameRef.current = modelName
-  const remoteAsrModelRef = useRef(remoteAsrModel ?? null)
-  remoteAsrModelRef.current = remoteAsrModel ?? null
   const micDeviceRef = useRef(micDeviceName ?? null)
   micDeviceRef.current = micDeviceName ?? null
   const systemDeviceRef = useRef(systemDeviceName ?? null)
@@ -198,16 +195,10 @@ export function useAudioTest(
           setLevelActive(update.levels.some((l) => l.is_active))
         })
 
-        // 注意：start_audio_test 会把被测模型保存为「当前转写配置」——这是后端既有行为，
-        // 自检选用的模型与随后开始录音的模型一致，因此保留该行为。
-        // 参数从 ref 读取：此刻的值即用户点击「开始测试」时看到的选择。
-        // remoteAsrModelRef：远程时把当前真实模型 id 一并传给后端（2026-09-28 竞态修复：
-        // 选择器的异步持久化可能未落盘，不显式传会拿旧模型跑测试）。
         const wavDuration = await startAudioTest(
           modelNameRef.current,
           micDeviceRef.current,
           systemDeviceRef.current,
-          remoteAsrModelRef.current,
         )
         if (!mounted) return
         // 兜底：后端未发 playback-started 时，用命令返回值启动进度条
